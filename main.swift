@@ -79,6 +79,7 @@ final class ScreenHost {
     let window: NSWindow
     let web: WKWebView
     var snapshotToggle = false
+    var lastSnapshotURL: URL?
 
     init(displayID: CGDirectDisplayID, uuid: String, screen: NSScreen, window: NSWindow, web: WKWebView) {
         self.displayID = displayID
@@ -376,6 +377,7 @@ final class SkyApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var isSleeping = false
     var powerCheckTimer: Timer?
     var screenDebounceWork: DispatchWorkItem?
+    var spaceSyncWork: DispatchWorkItem?
     var activity: NSObjectProtocol?
 
     // Weather state
@@ -433,6 +435,7 @@ final class SkyApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         wnc.addObserver(self, selector: #selector(onScreensSlept), name: NSWorkspace.screensDidSleepNotification, object: nil)
         wnc.addObserver(self, selector: #selector(onScreensWoke), name: NSWorkspace.screensDidWakeNotification, object: nil)
         wnc.addObserver(self, selector: #selector(onSystemWoke), name: NSWorkspace.didWakeNotification, object: nil)
+        wnc.addObserver(self, selector: #selector(onActiveSpaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         wnc.addObserver(self, selector: #selector(onSessionResigned), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         wnc.addObserver(self, selector: #selector(onSessionActivated), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
 
@@ -977,11 +980,29 @@ final class SkyApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     func scheduleSnapshots() {
         snapshotTimer?.invalidate()
         guard syncLockScreen else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 18) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             self?.writeSnapshots(force: false)
         }
         snapshotTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
             self?.writeSnapshots(force: false)
+        }
+    }
+
+    func syncActiveSpacesWithLatestSnapshot() {
+        guard syncLockScreen, visible else { return }
+        for host in hosts {
+            guard let url = host.lastSnapshotURL,
+                  FileManager.default.fileExists(atPath: url.path),
+                  let screen = NSScreen.screens.first(where: { displayID(of: $0) == host.displayID }) else { continue }
+            let cur = NSWorkspace.shared.desktopImageURL(for: screen)
+            if cur?.path != url.path {
+                do {
+                    try NSWorkspace.shared.setDesktopImageURL(url, for: screen, options: [:])
+                    log.info("Synced newly active Space wallpaper for display \(host.uuid)")
+                } catch {
+                    log.warning("Space wallpaper sync failed: \(error.localizedDescription)")
+                }
+            }
         }
     }
 
@@ -1009,7 +1030,7 @@ final class SkyApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                 let oldTag = host.snapshotToggle ? "b" : "a"
                 let newURL = dir.appendingPathComponent("snapshot-\(host.uuid)-\(tag).jpg")
                 let oldURL = dir.appendingPathComponent("snapshot-\(host.uuid)-\(oldTag).jpg")
-                let targetScreen = host.screen
+                let targetDisplayID = host.displayID
 
                 self.snapshotQueue.async {
                     if let tiff = img.tiffRepresentation,
@@ -1018,7 +1039,14 @@ final class SkyApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                         try? jpg.write(to: newURL, options: .atomic)
                         try? FileManager.default.removeItem(at: oldURL)
                         DispatchQueue.main.async {
-                            try? NSWorkspace.shared.setDesktopImageURL(newURL, for: targetScreen, options: [:])
+                            host.lastSnapshotURL = newURL
+                            if let screen = NSScreen.screens.first(where: { displayID(of: $0) == targetDisplayID }) {
+                                do {
+                                    try NSWorkspace.shared.setDesktopImageURL(newURL, for: screen, options: [:])
+                                } catch {
+                                    log.warning("setDesktopImageURL failed for \(host.uuid): \(error.localizedDescription)")
+                                }
+                            }
                             group.leave()
                         }
                     } else {
@@ -1088,6 +1116,16 @@ final class SkyApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             let stale = cachedWeather.map { Date().timeIntervalSince($0.fetchedAt) > 300 } ?? true
             if stale { fetchWeather(manual: false) }
         }
+    }
+
+    @objc func onActiveSpaceChanged() {
+        // 切换桌面空间或从全屏 App 返回桌面时，若该 Space 之前未激活导致错过快照同步，立即补同步最新快照
+        spaceSyncWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.syncActiveSpacesWithLatestSnapshot()
+        }
+        spaceSyncWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
     @objc func onScreenLocked() {
