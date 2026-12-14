@@ -84,3 +84,11 @@ sky.html?lat=39.9042&lon=116.4074&at=16.72&scene=bay&cloud=0.36&wind=6
 ```
 
 常用参数：`at`（小时 0–24）、`d`（日期 `YYYY-MM-DD`）、`scene`（`bay` / `city` / `island` / `none`）、`cloud` / `rain` / `snow` / `fog` / `thunder`（`0–1`）、`wind` / `winddir`、`eggs`（`0` / `1`）。
+
+---
+
+## Contributors
+
+- [@Chase-Beauty](https://github.com/Chase-Beauty) — Creator, product direction & visual tuning
+- **Antigravity** (Google DeepMind) — WebGL sky/ocean/lighthouse renderer, astronomy & Swift macOS architecture co-development
+
