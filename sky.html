@@ -1,0 +1,1866 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>SkyWallpaper</title>
+<style>
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+canvas { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; display: block; }
+#ov { pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="ov"></canvas>
+<script>
+'use strict';
+
+/* ==================== Config & State ==================== */
+const Q = new URLSearchParams(location.search);
+const CFG = window.__CFG || {};
+function qp(name) {
+  const v = Q.get(name);
+  if (v !== null && v !== undefined) return v;
+  return CFG[name] !== undefined && CFG[name] !== null ? String(CFG[name]) : null;
+}
+
+const SCENE_ID = { none: 0, bay: 1, city: 2, island: 3 };
+
+const STATE = {
+  lat: parseFloat(qp('lat') || '39.9042'),
+  lon: parseFloat(qp('lon') || '116.4074'),
+  tz: parseFloat(qp('tz') || '8'),
+  at: qp('at'),
+  dateStr: qp('d'),
+  scene: qp('scene') || 'bay',       // 'bay' (方案A 默认), 'city' (方案B), 'island' (方案C), 'none' (纯净海面)
+  easterEggs: qp('eggs') !== '0',    // 远船 / 飞鸟 / 流星
+  wfps: parseFloat(qp('wfps') ?? '-1'),
+  brightness: parseFloat(qp('brightness') || '1.0'),
+  vignette: parseFloat(qp('vignette') || '0.15'),
+  paused: false,
+  powerSave: false,
+  dbg: {
+    cloud: qp('cloud'),
+    rain: qp('rain'),
+    snow: qp('snow'),
+    fog: qp('fog'),
+    wind: qp('wind'),
+    winddir: qp('winddir'),
+    thunder: qp('thunder')
+  }
+};
+
+const D2R = Math.PI / 180;
+const R2D = 180 / Math.PI;
+const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (e0, e1, x) => {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const mix3 = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+
+/* ==================== Astronomy ==================== */
+function localSidereal(n) {
+  const gmst = ((18.697374558 + 24.06570982441908 * n) % 24 + 24) % 24;
+  return (gmst * 15 + STATE.lon) * D2R;
+}
+
+function equToHoriz(ra, dec, lst) {
+  const ha = lst - ra;
+  const latR = STATE.lat * D2R;
+  const sinAlt = Math.sin(latR) * Math.sin(dec) + Math.cos(latR) * Math.cos(dec) * Math.cos(ha);
+  const alt = Math.asin(clamp(sinAlt, -1, 1));
+  const az = Math.atan2(Math.sin(ha), Math.cos(ha) * Math.sin(latR) - Math.tan(dec) * Math.cos(latR));
+  return { alt: alt * R2D, az: ((az * R2D + 180) % 360 + 360) % 360, ra, dec };
+}
+
+function altAzToVec(altDeg, azDeg) {
+  const a = altDeg * D2R, z = azDeg * D2R;
+  return [Math.cos(a) * Math.sin(z), Math.sin(a), Math.cos(a) * Math.cos(z)];
+}
+
+function sunPos(ms) {
+  const jd = ms / 86400000 + 2440587.5;
+  const n = jd - 2451545.0;
+  const L = ((280.460 + 0.9856474 * n) % 360 + 360) % 360;
+  const g = (((357.528 + 0.9856003 * n) % 360 + 360) % 360) * D2R;
+  const lam = (L + 1.915 * Math.sin(g) + 0.020 * Math.sin(2 * g)) * D2R;
+  const eps = (23.439 - 0.0000004 * n) * D2R;
+  const ra = Math.atan2(Math.cos(eps) * Math.sin(lam), Math.cos(lam));
+  const dec = Math.asin(Math.sin(eps) * Math.sin(lam));
+  return equToHoriz(ra, dec, localSidereal(n));
+}
+
+function moonPos(ms) {
+  const jd = ms / 86400000 + 2440587.5;
+  const n = jd - 2451545.0;
+  const L = (218.316 + 13.176396 * n) * D2R;
+  const M = (134.963 + 13.064993 * n) * D2R;
+  const F = (93.272 + 13.229350 * n) * D2R;
+  const lam = L + 6.289 * D2R * Math.sin(M);
+  const beta = 5.128 * D2R * Math.sin(F);
+  const eps = 23.439 * D2R;
+  const ra = Math.atan2(Math.sin(lam) * Math.cos(eps) - Math.tan(beta) * Math.sin(eps), Math.cos(lam));
+  const dec = Math.asin(clamp(Math.sin(beta) * Math.cos(eps) + Math.cos(beta) * Math.sin(eps) * Math.sin(lam), -1, 1));
+  return equToHoriz(ra, dec, localSidereal(n));
+}
+
+function refracted(altDeg) {
+  if (altDeg < -2.0) return altDeg;
+  const h = Math.max(-1.8, altDeg);
+  const r = 1.02 / Math.tan((h + 10.3 / (h + 5.11)) * D2R) / 60;
+  return altDeg + clamp(r, 0, 0.65);
+}
+
+function equToHorizMatrix(ms) {
+  const jd = ms / 86400000 + 2440587.5;
+  const n = jd - 2451545.0;
+  const lst = localSidereal(n);
+  const lat = STATE.lat * D2R;
+  const cL = Math.cos(lst), sL = Math.sin(lst);
+  const cP = Math.cos(lat), sP = Math.sin(lat);
+  return new Float32Array([
+    -sL,      cP * cL, -sP * cL,
+     cL,      cP * sL, -sP * sL,
+     0.0,     sP,       cP
+  ]);
+}
+
+function mulMat3Vec3(m, v) {
+  return [
+    m[0] * v[0] + m[3] * v[1] + m[6] * v[2],
+    m[1] * v[0] + m[4] * v[1] + m[7] * v[2],
+    m[2] * v[0] + m[5] * v[1] + m[8] * v[2]
+  ];
+}
+
+function equDegToXYZ(raDeg, decDeg) {
+  const ra = raDeg * D2R, dec = decDeg * D2R;
+  return [Math.cos(dec) * Math.cos(ra), Math.cos(dec) * Math.sin(ra), Math.sin(dec)];
+}
+const GAL_POLE_EQ = equDegToXYZ(192.8595, 27.1283);
+const GAL_CEN_EQ  = equDegToXYZ(266.405, -28.936);
+
+/* ==================== Camera ==================== */
+function cross(a, b) { return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+function dot3(a, b)  { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+function norm3(a)    { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; }
+
+const CAM_ALT = 19.5 * D2R;
+const FOV_H = 104 * D2R;
+let W = 1600, H = 1000, DPR = 1, GL_W = 1600, GL_H = 1000;
+let horizonY = 815, focal = 800, offY = 500;
+let camAzRad = Math.PI;
+let camF = [0, Math.sin(CAM_ALT), -Math.cos(CAM_ALT)];
+let camR = [-1, 0, 0];
+let camU = [0, Math.cos(CAM_ALT), Math.sin(CAM_ALT)];
+
+function updateCamera(sun) {
+  horizonY = H * 0.815;
+  const refW = Math.min(W, H * 1.95);
+  focal = (refW * 0.5) / Math.tan(FOV_H * 0.5);
+
+  const sunDelta = ((sun.az - 180 + 540) % 360) - 180;
+  const followSun = smoothstep(-16, -2, sun.alt);
+  const camAzDeg = 180 + followSun * sunDelta * 0.66;
+  camAzRad = camAzDeg * D2R;
+
+  camF = [Math.cos(CAM_ALT) * Math.sin(camAzRad), Math.sin(CAM_ALT), Math.cos(CAM_ALT) * Math.cos(camAzRad)];
+  camR = norm3(cross([0, 1, 0], camF));
+  camU = norm3(cross(camF, camR));
+
+  const hDir = [Math.sin(camAzRad), 0, Math.cos(camAzRad)];
+  const z0 = dot3(hDir, camF);
+  const p0y = -(dot3(hDir, camU) / z0) * focal;
+  offY = horizonY - p0y;
+}
+
+/* ==================== Twilight Sky Palette ==================== */
+const PAL_KEYS = [
+  { a: -90, z: [4, 7, 17],    h: [9, 13, 28],    s: [19, 24, 46] },
+  { a: -18, z: [6, 10, 26],   h: [15, 20, 44],   s: [34, 42, 74] },
+  { a: -12, z: [10, 16, 42],  h: [34, 32, 66],   s: [76, 66, 106] },
+  { a: -8,  z: [16, 24, 58],  h: [62, 46, 78],   s: [122, 88, 118] },
+  { a: -5,  z: [22, 32, 74],  h: [98, 58, 76],   s: [168, 108, 114] },
+  { a: -2,  z: [28, 42, 94],  h: [154, 80, 64],  s: [228, 138, 98] },
+  { a: 0,   z: [34, 52, 112], h: [216, 114, 62], s: [254, 172, 104] },
+  { a: 3.5, z: [42, 76, 146], h: [238, 158, 92], s: [255, 204, 146] },
+  { a: 9,   z: [46, 100, 180],h: [200, 182, 158],s: [252, 228, 202] },
+  { a: 22,  z: [38, 98, 188], h: [148, 188, 226],s: [242, 246, 246] },
+  { a: 45,  z: [30, 88, 182], h: [132, 182, 226],s: [240, 246, 250] },
+  { a: 75,  z: [26, 82, 178], h: [124, 176, 224],s: [242, 248, 252] }
+];
+
+function getPalette(alt) {
+  let i = 0;
+  while (i < PAL_KEYS.length - 2 && alt > PAL_KEYS[i + 1].a) i++;
+  const A = PAL_KEYS[i], B = PAL_KEYS[i + 1];
+  const t = clamp((alt - A.a) / (B.a - A.a), 0, 1);
+  const z = mix3(A.z, B.z, t), h = mix3(A.h, B.h, t), s = mix3(A.s, B.s, t);
+  return {
+    z: [z[0]/255, z[1]/255, z[2]/255],
+    h: [h[0]/255, h[1]/255, h[2]/255],
+    s: [s[0]/255, s[1]/255, s[2]/255]
+  };
+}
+
+/* ==================== Weather Mapping ==================== */
+function weatherNow() {
+  const w = window.__weather || {};
+  const dbg = STATE.dbg;
+  const num01 = (v, d) => (v === null || v === undefined || v === '') ? d : clamp(parseFloat(v), 0, 1);
+
+  const code = w.code || 0;
+  const precip = w.precip || 0;
+  const isDrizzle = code >= 51 && code <= 57;
+  const isRainCode = (code >= 61 && code <= 67) || (code >= 80 && code <= 82);
+  const isSnowCode = (code >= 71 && code <= 77) || code === 85 || code === 86;
+  const isFogCode  = code === 45 || code === 48;
+  const isThunder  = code === 95 || code === 96 || code === 99;
+
+  let baseCloud = clamp(w.cloud || 0, 0, 1);
+  if (isThunder) baseCloud = Math.max(baseCloud, 0.92);
+  else if (isRainCode || isSnowCode) baseCloud = Math.max(baseCloud, 0.78);
+  else if (isDrizzle) baseCloud = Math.max(baseCloud, 0.72);
+  else if (code === 3) baseCloud = Math.max(baseCloud, 0.85);
+  const cloud = num01(dbg.cloud, baseCloud);
+
+  let baseRain = 0;
+  if (!isSnowCode) {
+    if (isThunder) baseRain = clamp(0.55 + precip / 4, 0.55, 1.0);
+    else if (code === 65 || code === 82) baseRain = clamp(0.65 + precip / 5, 0.65, 1.0);
+    else if (code === 63 || code === 81) baseRain = clamp(0.40 + precip / 4, 0.40, 0.85);
+    else if (isRainCode) baseRain = clamp(0.22 + precip / 3.5, 0.22, 0.70);
+    else if (isDrizzle) baseRain = clamp(0.14 + precip / 3, 0.14, 0.35);
+    else if (precip > 0.02) baseRain = clamp(precip / 3.0, 0.12, 1.0);
+  }
+  const rain = num01(dbg.rain, baseRain);
+
+  let baseSnow = 0;
+  if (isSnowCode) {
+    if (code === 75 || code === 86) baseSnow = clamp(0.70 + precip / 4, 0.70, 1.0);
+    else if (code === 73) baseSnow = clamp(0.45 + precip / 4, 0.45, 0.85);
+    else baseSnow = clamp(0.28 + precip / 4, 0.28, 0.65);
+  }
+  const snow = num01(dbg.snow, baseSnow);
+
+  let baseFog = 0;
+  if (w.vis && w.vis > 0) baseFog = clamp((10000 - w.vis) / 9000, 0, 0.88);
+  if (isFogCode) baseFog = Math.max(baseFog, code === 48 ? 0.72 : 0.58);
+  const fog = num01(dbg.fog, baseFog);
+
+  const thunder = num01(dbg.thunder, isThunder ? (code === 99 ? 1.0 : 0.75) : 0);
+  const windSpeed = (dbg.wind !== null && dbg.wind !== undefined && dbg.wind !== '') ? parseFloat(dbg.wind) : (w.windSpeed || 3.5);
+  const windDir = (dbg.winddir !== null && dbg.winddir !== undefined && dbg.winddir !== '') ? parseFloat(dbg.winddir) : (w.windDir || 250);
+
+  return { cloud, rain, snow, fog, thunder, windSpeed, windDir, code };
+}
+
+/* ==================== Real Bright Star Catalog (J2000) ==================== */
+const BRIGHT_STARS = [
+  [101.287,-16.716,-1.46,0.00],[95.988,-52.696,-0.72,0.15],[219.902,-60.834,-0.27,0.71],[213.915,19.182,-0.05,1.23],
+  [279.235,38.784,0.03,0.00],[79.172,45.998,0.08,0.80],[78.634,-8.202,0.13,-0.03],[114.825,5.225,0.34,0.42],
+  [88.793,7.407,0.42,1.85],[24.429,-57.237,0.46,-0.16],[210.956,-60.373,0.61,-0.23],[297.696,8.868,0.76,0.22],
+  [186.650,-63.099,0.77,-0.24],[68.980,16.509,0.86,1.54],[247.352,-26.432,0.96,1.83],[201.298,-11.161,0.97,-0.23],
+  [116.329,28.026,1.14,1.00],[344.413,-29.622,1.16,0.09],[310.358,45.280,1.25,0.09],[191.930,-59.689,1.25,-0.23],
+  [152.093,11.967,1.35,-0.11],[104.656,-28.972,1.50,-0.21],[113.649,31.888,1.58,0.03],[187.791,-57.113,1.63,1.59],
+  [263.402,-37.104,1.63,-0.22],[81.283,6.350,1.64,-0.22],[81.573,28.607,1.65,-0.13],[138.300,-69.717,1.68,0.00],
+  [84.053,-1.202,1.69,-0.19],[332.058,-46.961,1.74,-0.13],[85.190,-1.943,1.77,-0.21],[193.507,55.960,1.77,-0.02],
+  [165.932,61.751,1.79,1.07],[51.081,49.861,1.79,0.48],[107.098,-26.393,1.84,0.67],[276.043,-34.385,1.85,-0.03],
+  [206.885,49.313,1.86,-0.19],[264.330,-42.998,1.87,0.40],[89.882,44.947,1.90,0.03],[252.166,-69.028,1.92,1.44],
+  [99.428,16.399,1.93,0.00],[306.412,-56.735,1.94,-0.20],[95.675,-17.956,1.98,-0.23],[141.897,-8.659,1.98,1.44],
+  [37.955,89.264,1.98,0.60],[31.793,23.462,2.00,1.15],[154.993,19.841,2.01,1.15],[10.897,-17.987,2.04,1.02],
+  [283.816,-26.297,2.05,-0.20],[211.671,-36.370,2.06,1.01],[86.939,-9.670,2.06,-0.17],[17.433,35.621,2.06,1.58],
+  [2.097,29.091,2.06,-0.11],[222.676,74.156,2.08,1.47],[263.734,12.560,2.08,0.15],[47.042,40.956,2.12,-0.05],
+  [177.265,14.572,2.14,0.09],[10.127,56.537,2.23,1.17],[269.152,51.489,2.23,1.52],[233.672,26.715,2.23,-0.02],
+  [200.981,54.925,2.23,0.02],[305.557,40.257,2.23,0.68],[83.002,-0.299,2.23,-0.22],[2.295,59.150,2.27,0.34],
+  [30.975,42.330,2.26,1.21],[240.083,-22.622,2.32,-0.12],[165.460,56.382,2.37,-0.02],[221.247,27.074,2.37,0.97],
+  [326.046,9.875,2.39,1.53],[14.177,60.717,2.47,-0.15],[178.458,53.695,2.44,0.00],[345.944,28.083,2.42,1.67],
+  [311.553,33.970,2.48,1.03],[346.190,15.205,2.49,-0.04],[241.359,-19.805,2.50,-0.07],[45.570,4.090,2.53,1.64],
+  [168.527,20.524,2.56,0.12],[20.826,60.235,2.68,0.13],[296.565,10.613,2.72,1.52],[292.680,27.960,3.05,1.13],
+  [296.244,45.131,2.87,-0.03],[3.309,15.184,2.83,-0.23],[28.660,20.808,2.64,0.13],[74.248,33.166,2.69,1.53],
+  [89.930,37.213,2.62,-0.08],[76.492,43.823,2.99,0.54],[56.871,24.105,2.87,-0.09],[84.411,21.143,3.00,-0.19],
+  [67.154,19.180,3.53,1.01],[64.948,15.628,3.65,0.99],[100.983,25.131,2.98,1.40],[95.740,22.514,2.88,1.64],
+  [109.286,21.982,3.53,0.34],[111.432,27.798,3.58,1.10],[146.463,23.774,2.98,0.81],[154.173,23.417,3.44,0.31],
+  [151.833,16.763,3.52,-0.11],[168.560,15.430,3.34,0.06],[183.857,57.033,3.31,0.08],[134.802,48.042,3.14,0.19],
+  [155.582,41.499,3.05,1.58],[169.620,33.094,3.01,1.14],[167.416,44.499,3.01,1.14],[28.599,63.670,3.38,-0.13],
+  [58.533,31.884,2.85,0.12],[59.463,40.010,2.89,-0.18],[55.731,47.788,3.01,-0.13],[45.199,53.506,2.93,0.70],
+  [105.756,-23.833,3.02,-0.18],[111.024,-29.303,2.45,-0.08],[109.208,-37.097,2.70,-0.22],[120.896,-40.003,2.25,-0.27],
+  [217.957,38.308,3.03,0.19],[225.487,40.391,3.50,0.97],[208.671,18.398,2.68,0.58],[195.544,10.959,2.83,1.28],
+  [190.415,-1.449,2.74,0.36],[194.007,3.397,3.38,1.23],[203.673,-0.596,3.38,0.10],[222.720,-16.042,2.75,0.15],
+  [229.252,-9.383,2.61,-0.11],[236.067,6.426,2.63,1.17],[248.971,-28.216,2.82,-0.13],[252.541,-34.293,2.29,1.15],
+  [262.691,-37.296,2.69,-0.22],[265.622,-39.030,2.41,1.19],[275.249,-29.828,2.81,1.38],[276.993,-25.422,2.81,1.04],
+  [285.653,-29.880,2.60,0.08],[281.414,-26.991,2.05,-0.20],[285.950,-21.024,2.89,0.35],[257.595,-15.725,2.43,0.06],
+  [265.868,4.567,2.77,1.16],[243.587,-3.694,2.74,1.58],[247.555,21.490,2.77,0.94],[250.322,31.603,2.81,0.65],
+  [258.662,14.390,3.12,1.44],[271.364,28.765,3.25,-0.02],[282.520,33.363,3.52,-0.00],[298.828,6.407,3.71,0.86],
+  [291.375,3.115,3.36,0.32],[286.353,13.863,2.99,0.01],[304.514,-14.781,3.08,0.79],[326.760,-16.127,2.87,0.29],
+  [331.446,-0.320,2.96,0.98],[322.890,-5.571,2.91,0.83],[319.645,62.586,2.44,0.22],[322.165,70.561,3.23,-0.22],
+  [354.837,77.632,3.21,1.03],[262.608,52.301,2.79,0.98],[245.998,61.514,2.74,0.91],[211.097,64.376,3.65,-0.05],
+  [172.851,69.331,3.85,1.62],[83.858,-5.391,2.77,-0.24],[83.784,9.934,3.39,-0.18],[82.061,-2.397,3.35,-0.22],
+  [72.460,6.961,3.19,0.45],[80.640,-20.759,2.84,0.82],[83.183,-17.822,2.58,0.21],[76.962,-5.086,2.79,0.13],
+  [59.507,-13.509,2.95,1.59],[44.565,-40.305,2.90,0.13],[183.952,-17.542,2.59,-0.11],[187.466,-23.397,2.65,0.89],
+  [187.466,-16.515,2.95,-0.05]
+];
+
+function bvToRGB(bv) {
+  const t = clamp(bv, -0.35, 1.9);
+  if (t < 0.0) { const f = (t + 0.35) / 0.35; return [lerp(0.66, 0.88, f), lerp(0.78, 0.92, f), 1.0]; }
+  if (t < 0.4) { const f = t / 0.4; return [lerp(0.88, 1.0, f), lerp(0.92, 0.98, f), lerp(1.0, 0.95, f)]; }
+  if (t < 1.0) { const f = (t - 0.4) / 0.6; return [1.0, lerp(0.98, 0.86, f), lerp(0.95, 0.68, f)]; }
+  const f = (t - 1.0) / 0.9; return [1.0, lerp(0.86, 0.66, f), lerp(0.68, 0.44, f)];
+}
+
+function buildStarBufferData() {
+  const total = BRIGHT_STARS.length + 950;
+  const out = new Float32Array(total * 8);
+  let idx = 0;
+  for (let i = 0; i < BRIGHT_STARS.length; i++) {
+    const [ra, dec, mag, bv] = BRIGHT_STARS[i];
+    const p = equDegToXYZ(ra, dec), col = bvToRGB(bv);
+    const flux = clamp(Math.pow(10, -0.22 * (mag + 0.5)) * 1.25, 0.28, 1.85);
+    const sz = clamp(2.8 + (3.6 - mag) * 1.55, 2.3, 10.5);
+    out[idx++] = p[0]; out[idx++] = p[1]; out[idx++] = p[2]; out[idx++] = sz;
+    out[idx++] = col[0] * flux; out[idx++] = col[1] * flux; out[idx++] = col[2] * flux;
+    out[idx++] = (i * 1.6180339) % 6.28318;
+  }
+  let seed = 20261213;
+  const rnd = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+  const gPole = GAL_POLE_EQ, gX = norm3(GAL_CEN_EQ), gY = norm3(cross(gPole, gX));
+  for (let i = 0; i < 950; i++) {
+    let p;
+    if (i < 320) {
+      const lon = rnd() * Math.PI * 2, lat = (rnd() + rnd() + rnd() - 1.5) * 0.28;
+      const cB = Math.cos(lat), sB = Math.sin(lat), cL = Math.cos(lon), sL = Math.sin(lon);
+      p = [gX[0]*cB*cL + gY[0]*cB*sL + gPole[0]*sB, gX[1]*cB*cL + gY[1]*cB*sL + gPole[1]*sB, gX[2]*cB*cL + gY[2]*cB*sL + gPole[2]*sB];
+    } else {
+      const u = rnd() * 2 - 1, phi = rnd() * Math.PI * 2, s = Math.sqrt(Math.max(0, 1 - u * u));
+      p = [s * Math.cos(phi), s * Math.sin(phi), u];
+    }
+    const mag = 3.5 + Math.pow(rnd(), 0.72) * 2.4;
+    const col = bvToRGB(-0.15 + Math.pow(rnd(), 1.3) * 1.55);
+    const flux = clamp(Math.pow(10, -0.25 * (mag - 2.3)) * (0.65 + 0.45 * rnd()), 0.16, 0.85);
+    const sz = clamp(1.75 + (5.8 - mag) * 0.55, 1.65, 3.3);
+    out[idx++] = p[0]; out[idx++] = p[1]; out[idx++] = p[2]; out[idx++] = sz;
+    out[idx++] = col[0] * flux; out[idx++] = col[1] * flux; out[idx++] = col[2] * flux;
+    out[idx++] = rnd() * 6.28318;
+  }
+  return { data: out, count: total };
+}
+
+/* ==================== WebGL Setup & Shaders ==================== */
+const glcv = document.getElementById('gl');
+const gl = glcv.getContext('webgl', {
+  alpha: false,
+  antialias: false,
+  depth: false,
+  stencil: false,
+  preserveDrawingBuffer: false,
+  powerPreference: 'low-power'
+});
+const ovcv = document.getElementById('ov');
+const ovctx = ovcv.getContext('2d', { alpha: true });
+
+function compileShader(type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    console.error('Shader error:', gl.getShaderInfoLog(sh));
+    throw new Error(gl.getShaderInfoLog(sh));
+  }
+  return sh;
+}
+
+function linkProgram(vsSrc, fsSrc) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compileShader(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    console.error('Link error:', gl.getProgramInfoLog(p));
+    throw new Error(gl.getProgramInfoLog(p));
+  }
+  return p;
+}
+
+const QUAD_VS = `
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() {
+  vUv = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+`;
+
+const BAKE_FS = `
+precision highp float;
+varying vec2 vUv;
+uniform float uMode;
+
+vec2 hash22(vec2 p, vec2 period) {
+  p = mod(p, period);
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+float hash21(vec2 p, vec2 period) {
+  p = mod(p, period);
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float vnoise(vec2 uv, vec2 period) {
+  vec2 p = uv * period, i = floor(p), f = fract(p), u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash21(i, period), hash21(i + vec2(1, 0), period), u.x),
+             mix(hash21(i + vec2(0, 1), period), hash21(i + vec2(1, 1), period), u.x), u.y);
+}
+float fbm(vec2 uv, vec2 period) {
+  float s = 0.0, amp = 0.5, norm = 0.0; vec2 per = period;
+  for (int i = 0; i < 6; i++) { s += amp * vnoise(uv, per); norm += amp; amp *= 0.5; per *= 2.0; }
+  return s / norm;
+}
+float worley(vec2 uv, vec2 period) {
+  vec2 p = uv * period, i = floor(p), f = fract(p); float md = 1.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 nb = vec2(float(x), float(y)), diff = nb + hash22(i + nb, period) - f;
+    md = min(md, dot(diff, diff));
+  }
+  return sqrt(md);
+}
+float worleyFbm(vec2 uv, vec2 period) {
+  return (1.0 - worley(uv, period)) * 0.60 + (1.0 - worley(uv, period * 2.0)) * 0.28 + (1.0 - worley(uv, period * 4.0)) * 0.12;
+}
+void main() {
+  if (uMode < 0.5) {
+    float pBase = fbm(vUv, vec2(6.0, 6.0));
+    float wBase = worleyFbm(vUv + vec2(0.17, 0.31), vec2(6.0, 6.0));
+    gl_FragColor = vec4(
+      clamp(mix(pBase, wBase, 0.42), 0.0, 1.0),
+      fbm(vUv + vec2(0.41, 0.13), vec2(20.0, 20.0)),
+      fbm(vUv + vec2(0.73, 0.59), vec2(3.0, 3.0)),
+      worleyFbm(vUv + vec2(0.29, 0.83), vec2(12.0, 12.0))
+    );
+  } else {
+    vec2 warp = vec2(fbm(vUv + vec2(0.11, 0.23), vec2(4.0)) - 0.5, fbm(vUv + vec2(0.67, 0.41), vec2(4.0)) - 0.5) * 0.14;
+    gl_FragColor = vec4(
+      fbm(vUv + warp, vec2(4.0, 18.0)),
+      fbm(vUv * vec2(1.0, 2.0) - warp * 0.8 + vec2(0.37, 0.19), vec2(6.0, 22.0)),
+      fbm(vUv + vec2(0.51, 0.77), vec2(3.0, 6.0)),
+      vnoise(vUv + warp * 0.5, vec2(16.0, 48.0))
+    );
+  }
+}
+`;
+
+const COMMON_GLSL = `
+precision highp float;
+
+uniform vec2  uRes;
+uniform float uHorizonY, uFocal, uOffY;
+uniform vec3  uCamF, uCamR, uCamU;
+uniform vec3  uSunDir; uniform vec2 uSunPx; uniform float uSunAlt, uSunVis;
+uniform vec3  uMoonDir; uniform vec2 uMoonPx; uniform float uMoonAlt, uMoonPhaseK, uMoonR, uMoonPxR;
+uniform vec3  uGalPole, uGalCen, uPalZ, uPalH, uPalS;
+uniform float uDayAmt, uNightAmt, uSunUp, uCloud, uRain, uSnow, uFog;
+uniform float uThunderFlash; uniform vec2 uThunderPos;
+uniform vec2  uWindVec; uniform float uWindN, uTime, uBrightness, uVignette;
+uniform int   uScene; // 0=none, 1=bay, 2=city, 3=island
+uniform vec3  uShip;  // x = screenX (0..1), y = seaRelY below horizon (0..1), z = visibility/brightness (0..1)
+uniform sampler2D uTexCum, uTexCir;
+
+vec3 screenToRay(vec2 fragPx) {
+  float rx = (fragPx.x - uRes.x * 0.5) / uFocal;
+  float ry = -(fragPx.y - uOffY) / uFocal;
+  return normalize(uCamF + rx * uCamR + ry * uCamU);
+}
+float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+float hash11(float p) { p = fract(p * 0.1031); p *= p + 33.33; p *= p + p; return fract(p); }
+float vnoise1(float x) { float i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f); return mix(hash11(i), hash11(i + 1.0), f); }
+float fbm1(float x) {
+  float s = 0.0, a = 0.5;
+  for (int i = 0; i < 5; i++) { s += a * vnoise1(x); x *= 2.05; a *= 0.5; }
+  return s;
+}
+
+vec3 sunColor() {
+  float ext = clamp((uSunAlt + 1.5) / 14.0, 0.0, 1.0);
+  return mix(vec3(1.0, 0.56, 0.28), vec3(1.0, 0.97, 0.91), pow(ext, 0.65));
+}
+
+vec3 getFogColor() {
+  vec3 base = mix(uPalH, uPalS, 0.48);
+  float luma = dot(base, vec3(0.299, 0.587, 0.114));
+  vec3 desat = mix(base, vec3(luma * 0.96, luma * 0.98, luma * 1.02), 0.55);
+  vec3 nightFloor = vec3(0.042, 0.046, 0.062) + vec3(0.018, 0.012, 0.008) * uFog;
+  return mix(nightFloor, desat * 0.95, smoothstep(0.0, 0.85, uDayAmt));
+}
+
+vec3 evalSky(vec3 rd) {
+  float elev = clamp(rd.y, 0.0, 1.0);
+  float t = 1.0 - pow(1.0 - elev, 1.65);
+  vec3 cMid1 = mix(uPalZ, uPalH, 0.52), cMid2 = mix(uPalH, uPalS, 0.42);
+  vec3 col = mix(uPalS, cMid2, smoothstep(0.0, 0.22, t));
+  col = mix(col, cMid1, smoothstep(0.18, 0.58, t));
+  col = mix(col, uPalZ, smoothstep(0.50, 1.0, t));
+
+  float cosSun = max(0.0, dot(rd, uSunDir));
+  float twiStr = clamp(1.0 - abs(uSunAlt) / 26.0, 0.0, 1.0);
+  float horizBand = exp(-elev * 5.2);
+  vec3 warmScatter = mix(uPalH, uPalS, 0.65) * vec3(1.05, 0.95, 0.86);
+  col += warmScatter * (pow(cosSun, 3.0) * 0.42 * twiStr + pow(cosSun, 10.0) * 0.22 * (0.3 + 0.7 * twiStr)) * (0.35 + 0.65 * horizBand);
+  col += sunColor() * pow(cosSun, 6.0) * 0.14 * uSunUp * (1.0 - 0.65 * uCloud);
+
+  float antiSun = max(0.0, -dot(normalize(vec3(rd.x, 0.0, rd.z) + 1e-5), normalize(vec3(uSunDir.x, 0.0, uSunDir.z) + 1e-5)));
+  vec3 coolTint = uPalZ * vec3(0.85, 0.92, 1.12) + vec3(0.015, 0.025, 0.055);
+  col = mix(col, coolTint, antiSun * horizBand * 0.22 * (1.0 - uDayAmt * 0.65));
+
+  float ovDesat = smoothstep(0.55, 0.98, uCloud);
+  float luma = dot(col, vec3(0.299, 0.587, 0.114));
+  vec3 ovSky = mix(vec3(luma * 0.88, luma * 0.92, luma * 1.02), vec3(0.42, 0.45, 0.51) * (0.10 + 0.90 * uDayAmt), 0.35);
+  col = mix(col, ovSky, ovDesat * 0.72);
+
+  if (uNightAmt > 0.02) {
+    col += vec3(0.13, 0.072, 0.042) * exp(-elev * 14.0) * uNightAmt * (0.55 + 0.45 * uCloud);
+  }
+  col *= 1.0 - uDayAmt * 0.08 * smoothstep(0.15, 0.85, elev);
+  return col;
+}
+
+vec4 evalClouds(vec3 rd, float detailScale) {
+  float elev = max(0.0, rd.y);
+  float hFade = smoothstep(0.0, 0.065, elev);
+  float zenFade = mix(1.0 - 0.12 * pow(elev, 2.0), 1.0, smoothstep(0.65, 0.90, uCloud));
+  vec3 sCol = sunColor();
+  float cosSun = max(0.0, dot(rd, uSunDir)), cosMoon = max(0.0, dot(rd, uMoonDir));
+
+  // Layer 1: High Fibrous Cirrus
+  vec2 cirUv = rd.xz / (elev + 0.18) * 0.16 + uWindVec * 0.0038 * uTime;
+  vec4 c1 = texture2D(uTexCir, cirUv);
+  vec4 c1b = texture2D(uTexCir, cirUv * 1.45 - uWindVec * 0.0014 * uTime + vec2(0.31, 0.17));
+  float cirRaw = mix(c1.r, c1b.g, 0.38) * (0.70 + 0.30 * c1.a);
+  float cirCov = mix(0.66, 0.38, clamp(uCloud * 1.2, 0.0, 1.0));
+  float cirA = smoothstep(cirCov, cirCov + 0.24, cirRaw) * (0.20 + 0.32 * clamp(uCloud * 1.4, 0.0, 1.0));
+  cirA *= (1.0 - 0.65 * smoothstep(0.70, 0.95, uCloud)) * hFade * 0.85;
+  float cirSun = smoothstep(-5.5, 5.0, uSunAlt);
+  vec3 cirLit = mix(vec3(0.11, 0.14, 0.24), mix(uPalS * vec3(1.04, 0.96, 0.90), vec3(0.98, 0.98, 1.0), 0.48 * uDayAmt), cirSun);
+  cirLit += sCol * pow(cosSun, 5.0) * 0.34 * cirSun;
+  if (uNightAmt > 0.05) {
+    cirLit += vec3(0.16, 0.20, 0.32) * uMoonPhaseK * pow(cosMoon, 4.0) * 0.35 * uNightAmt * step(0.0, uMoonAlt);
+  }
+
+  // Layer 2: Fluffy Cumulus / Dramatic Stratocumulus
+  float invH = 1.0 / (elev + 0.145);
+  vec2 cumUv = rd.xz * invH * 0.22 + uWindVec * 0.0020 * uTime;
+  vec2 morphUv = cumUv * 2.05 + uWindVec * 0.0009 * uTime + vec2(0.43, 0.21);
+  vec2 fineUv = cumUv * 4.20 - uWindVec * 0.0006 * uTime + vec2(0.19, 0.67);
+  vec4 m1 = texture2D(uTexCum, cumUv), m2 = texture2D(uTexCum, morphUv), m3 = texture2D(uTexCum, fineUv);
+
+  float heavyOv = smoothstep(0.62, 0.96, uCloud);
+  float clusterW = mix(0.62, 0.12, heavyOv);
+  float shape = mix(m1.r, m1.r * 0.58 + m1.b * 0.56, clusterW);
+  float erosion = m1.g * 0.52 + m2.a * 0.32 + m3.g * 0.16;
+  float densityRaw = shape - (1.0 - erosion) * mix(0.28, 0.12, heavyOv);
+  float covThresh = mix(0.68, 0.16, pow(clamp(uCloud, 0.0, 1.0), 1.28));
+  float edgeWidth = mix(0.20, 0.28, heavyOv);
+  float cumD = clamp((densityRaw - covThresh) / edgeWidth, 0.0, 1.0);
+  float cumA = smoothstep(0.0, 1.0, cumD) * (0.76 + 0.24 * smoothstep(0.15, 0.75, cumD));
+  cumA *= mix(0.84, 0.99, smoothstep(0.30, 0.88, uCloud)) * mix(hFade, smoothstep(0.0, 0.02, elev), heavyOv) * zenFade;
+
+  vec2 sunHoriz = normalize(uSunDir.xz + vec2(1e-5, 0.0));
+  float sunStep = mix(0.028, 0.013, clamp(uSunAlt / 45.0, 0.0, 1.0));
+  vec4 ms1 = texture2D(uTexCum, cumUv + sunHoriz * sunStep);
+  vec4 ms2 = texture2D(uTexCum, cumUv + sunHoriz * (sunStep * 2.4));
+  float sShape1 = mix(ms1.r, ms1.r * 0.58 + ms1.b * 0.56, clusterW);
+  float sShape2 = mix(ms2.r, ms2.r * 0.58 + ms2.b * 0.56, clusterW);
+  float sDens1 = clamp((sShape1 - (1.0 - ms1.g) * 0.20 - covThresh) / edgeWidth, 0.0, 1.0);
+  float sDens2 = clamp((sShape2 - (1.0 - ms2.g) * 0.20 - covThresh) / edgeWidth, 0.0, 1.0);
+
+  float billowH = clamp(m1.r * 0.50 + m2.r * 0.30 + m3.g * 0.20, 0.0, 1.0);
+  float slopeLit = clamp(0.54 + (shape - sShape1) * 3.8 + (sShape1 - sShape2) * 1.8, 0.0, 1.0);
+  float beer = exp(-max(0.0, sDens1 * 0.75 + sDens2 * 0.55 + cumD * 0.30) * mix(1.05, 1.85, heavyOv));
+  float litFactor = clamp(mix(beer, slopeLit, 0.58) * 0.72 + billowH * 0.36, 0.0, 1.0);
+
+  vec3 shadCol = mix(vec3(0.026, 0.035, 0.064), mix(uPalZ * 0.90, vec3(0.23, 0.19, 0.29), 0.45), smoothstep(-10.0, -1.0, uSunAlt));
+  shadCol = mix(shadCol, mix(vec3(0.64, 0.70, 0.80), vec3(0.32, 0.35, 0.41), heavyOv), smoothstep(0.0, 14.0, uSunAlt));
+  shadCol *= (1.0 - 0.34 * uRain);
+
+  vec3 litCol = mix(vec3(0.068, 0.088, 0.145) + vec3(0.050, 0.032, 0.022) * (1.0 - elev), mix(uPalH, uPalS, 0.65) * 0.85, smoothstep(-9.0, -3.5, uSunAlt));
+  litCol = mix(litCol, mix(uPalS * vec3(1.08, 0.90, 0.78), vec3(1.0, 0.60, 0.36), 0.38), smoothstep(-3.5, 0.5, uSunAlt));
+  litCol = mix(litCol, mix(vec3(0.99, 0.99, 1.0), vec3(0.72, 0.75, 0.80), heavyOv * 0.88), smoothstep(3.0, 16.0, uSunAlt));
+  litCol *= (1.0 - 0.25 * uRain);
+
+  float sunsetBand = smoothstep(-5.5, 1.5, uSunAlt) * (1.0 - smoothstep(4.5, 16.0, uSunAlt));
+  float underGlow = sunsetBand * (0.30 + 0.70 * pow(cosSun, 1.8)) * (1.0 - elev * 0.40);
+  vec3 cumCol = mix(shadCol, litCol, clamp(litFactor * (0.48 + 0.52 * uSunUp) + underGlow * 0.42, 0.0, 1.0));
+  float hg = 0.20 * pow(cosSun, 5.0) + 0.50 * pow(cosSun, 22.0);
+  cumCol += sCol * (1.0 - cumD * 0.55) * hg * (1.0 - 0.65 * heavyOv) * (0.42 + 0.58 * uSunUp) * smoothstep(-3.0, 4.0, uSunAlt);
+
+  if (uNightAmt > 0.05 && uMoonAlt > -1.0) {
+    float mRim = (1.0 - cumD * 0.55) * (0.18 * pow(cosMoon, 4.0) + 0.45 * pow(cosMoon, 18.0));
+    cumCol += vec3(0.55, 0.66, 0.88) * mRim * (0.25 + 0.75 * uMoonPhaseK) * uNightAmt;
+  }
+  if (uThunderFlash > 0.01 && detailScale > 0.5) {
+    float boltDist = length((rd.xz / (elev + 0.25)) - (uThunderPos - 0.5) * 2.2);
+    cumCol += vec3(0.78, 0.84, 1.0) * exp(-boltDist * 1.4) * uThunderFlash * (0.45 + 0.55 * cumD);
+  }
+
+  vec3 horTint = mix(uPalH, uPalS, 0.5) * (0.15 + 0.85 * smoothstep(0.0, 0.7, uDayAmt));
+  cumCol = mix(cumCol, horTint, exp(-elev * 9.5) * 0.52);
+
+  float outA = cumA + cirA * (1.0 - cumA);
+  return vec4((cumCol * cumA + cirLit * cirA * (1.0 - cumA)) / max(outA, 1e-4), outA);
+}
+
+/* ==================== Horizon Scenes (A: Bay+Lighthouse, B: City, C: Pine Island) ==================== */
+vec4 evalHorizonScene(float sx, float h, bool isRefl) {
+  if (uScene == 0 || h > 0.20) return vec4(0.0);
+
+  vec3 fogCol = getFogColor();
+  float nightGlow = smoothstep(2.0, -5.0, uSunAlt);
+  float rimAmt = smoothstep(-5.0, 2.0, uSunAlt) * (1.0 - smoothstep(4.0, 18.0, uSunAlt));
+  vec3 sCol = sunColor();
+  float sunX = clamp(uSunPx.x / max(uRes.x, 1.0), 0.0, 1.0);
+  float sunProx = exp(-abs(sx - sunX) * 3.2);
+  // Rough ocean blurs silhouette edges heavily in reflections -> ZERO abrupt dark triangle on sea!
+  float edgeSoft = isRefl ? 0.018 : 0.0014;
+
+  /* ---- 方案 A: 远山海湾 + 孤岛灯塔 ---- */
+  if (uScene == 1) {
+    float bayDipL = smoothstep(0.50, 0.20, sx);
+    float bayDipR = smoothstep(0.62, 0.88, sx);
+    float farH = (0.012 + 0.048 * fbm1(sx * 5.8 + 1.4)) * (0.18 + 0.82 * max(bayDipL, bayDipR));
+    farH *= (1.0 - 0.72 * exp(-pow((sx - 0.54) / 0.13, 2.0)));
+
+    float penEnv = smoothstep(0.37, 0.24, sx) * (0.45 + 0.55 * smoothstep(0.0, 0.16, sx));
+    float penH = (0.008 + 0.032 * fbm1(sx * 9.5 + 7.2)) * penEnv;
+    float capeBump = 0.0155 * exp(-pow((sx - 0.305) / 0.026, 2.0));
+    float isletR = (0.006 + 0.018 * fbm1(sx * 14.0 + 3.1)) * exp(-pow((sx - 0.755) / 0.055, 2.0));
+    float nearH = max(penH + capeBump, isletR);
+
+    vec3 outCol = vec3(0.0);
+    float outA = 0.0;
+
+    if (h < farH + edgeSoft * 1.5) {
+      float mA = smoothstep(farH + edgeSoft, farH - edgeSoft * 0.7, h);
+      vec3 farBase = mix(uPalZ * 0.48 + vec3(0.01, 0.015, 0.03), mix(uPalH, vec3(0.28, 0.34, 0.44), 0.5), uDayAmt);
+      farBase = mix(farBase, fogCol, 0.55 + 0.35 * uFog);
+      if (!isRefl) farBase += sCol * smoothstep(farH - 0.006, farH, h) * rimAmt * (0.35 + 0.65 * sunProx) * 0.32;
+      outCol = farBase; outA = mA * (1.0 - 0.45 * uFog);
+    }
+
+    if (h < nearH + edgeSoft * 1.5) {
+      float nA = smoothstep(nearH + edgeSoft, nearH - edgeSoft * 0.7, h);
+      vec3 nearBase = mix(vec3(0.018, 0.024, 0.042), mix(uPalZ * 0.55, vec3(0.14, 0.18, 0.25), 0.55), uDayAmt);
+      nearBase = mix(nearBase, fogCol, 0.24 + 0.48 * uFog);
+      if (!isRefl) nearBase += sCol * smoothstep(nearH - 0.0045, nearH, h) * rimAmt * (0.3 + 0.7 * sunProx) * 0.28;
+
+      // Subtle warm coastal village pinpoints near shoreline at dusk/night
+      if (nightGlow > 0.05 && h < 0.0085 && sx > 0.15 && sx < 0.28) {
+        float cell = floor(sx * 240.0);
+        float hasL = step(0.84, hash11(cell * 13.7 + 5.1));
+        float lx = fract(sx * 240.0) - 0.5;
+        float ly = (h - (0.0015 + hash11(cell * 7.3) * 0.0045)) / 0.0022;
+        float dotG = exp(-(lx * lx * 14.0 + ly * ly * 10.0)) * hasL;
+        nearBase += vec3(1.0, 0.78, 0.42) * dotG * nightGlow * (isRefl ? 0.60 : 0.95);
+      }
+      outCol = mix(outCol, nearBase, nA);
+      outA = max(outA, nA * (1.0 - 0.22 * uFog));
+    }
+
+    // Classic Coastal Lighthouse + Keeper's Cottage silhouette at sx = 0.305
+    float lhX = 0.305;
+    float lhBase = 0.0135;
+    float lhGalleryY = 0.0415; // gallery balcony deck
+    float lhLampY = 0.0450;    // center of glass lantern room
+    float lhRoofY = 0.0485;    // base of conical cupola roof
+    float lhTipY  = 0.0555;    // finial spire tip
+    float dx = sx - lhX;
+    float adx = abs(dx);
+    if (!isRefl && h >= lhBase - 0.002 && h <= lhTipY + 0.003 && adx < 0.018) {
+      // 1. Gracefully tapered lighthouse tower
+      float tTow = clamp((h - lhBase) / (lhGalleryY - lhBase), 0.0, 1.0);
+      float towW = mix(0.0040, 0.0021, tTow);
+      float tower = smoothstep(towW + 0.00055, towW - 0.00035, adx) * step(lhBase - 0.001, h) * step(h, lhGalleryY);
+
+      // 2. Classic overhanging observation gallery / balcony deck
+      float gallery = smoothstep(0.0036, 0.0029, adx) * smoothstep(0.0015, 0.0006, abs(h - lhGalleryY));
+
+      // 3. Recessed glass lantern room frame (warm lit at night, dark-glass by day)
+      float lanternRoom = smoothstep(0.0022, 0.0016, adx) * step(lhGalleryY, h) * step(h, lhRoofY);
+
+      // 4. Conical cupola roof + slender finial spire
+      float tRoof = clamp((h - lhRoofY) / (lhTipY - 0.0025 - lhRoofY), 0.0, 1.0);
+      float roofW = mix(0.0027, 0.0003, tRoof);
+      float roof = smoothstep(roofW + 0.00045, roofW - 0.00025, adx) * step(lhRoofY, h) * step(h, lhTipY - 0.0022);
+      float finial = smoothstep(0.00055, 0.00020, adx) * step(lhTipY - 0.0026, h) * step(h, lhTipY);
+
+      // 5. Tiny keeper's cottage with pitched gable roof tucked right beside tower base (dx = -0.0115..-0.0035)
+      float cx = dx + 0.0074;
+      float cWallH = lhBase + 0.0068;
+      float cRoofPeak = lhBase + 0.0112;
+      float cHalfW = 0.0044;
+      float gableH = mix(cRoofPeak, cWallH, clamp(abs(cx) / (cHalfW + 0.0008), 0.0, 1.0));
+      float cottage = smoothstep(cHalfW + 0.0005, cHalfW - 0.0003, abs(cx)) * step(lhBase - 0.001, h) * smoothstep(gableH + 0.0006, gableH - 0.0004, h);
+
+      float structMask = max(max(tower, gallery), max(max(roof, finial), cottage));
+      float fullMask = max(structMask, lanternRoom);
+
+      if (fullMask > 0.01) {
+        // Daytime: subtle classic coastal lighthouse banding (soft weathered white & muted slate-red); Dusk/Night: crisp dark silhouette
+        float band = step(0.45, fract(tTow * 2.5));
+        vec3 dayTowerCol = mix(vec3(0.76, 0.78, 0.80), vec3(0.56, 0.30, 0.28), band * 0.55);
+        vec3 dayDarkCol  = vec3(0.20, 0.24, 0.31);
+        vec3 lhDayCol = mix(dayDarkCol, dayTowerCol, tower * 0.85);
+        lhDayCol = mix(lhDayCol, fogCol, 0.28 + 0.42 * uFog);
+        vec3 lhNightCol = vec3(0.016, 0.021, 0.036);
+        vec3 lhCol = mix(lhNightCol, lhDayCol, smoothstep(-1.0, 10.0, uSunAlt));
+
+        // Sunset warm rim along tower edge
+        lhCol += sCol * rimAmt * (0.20 + 0.45 * sunProx) * smoothstep(0.0008, 0.0028, adx) * 0.55;
+
+        // Soft luminous elliptical Fresnel lamp inside the glass lantern room (no harsh flat rectangle!)
+        if (lanternRoom > 0.05 && nightGlow > 0.04) {
+          vec2 lp = vec2(dx / 0.0020, (h - lhLampY) / 0.0030);
+          float lr2 = dot(lp, lp);
+          float ovalGlow = smoothstep(1.35, 0.05, lr2);
+          float coreHot  = exp(-lr2 * 2.2);
+          vec3 glassAmb  = vec3(0.42, 0.30, 0.16) * (0.28 + 0.32 * ovalGlow);
+          vec3 lampInner = mix(vec3(1.0, 0.80, 0.44), vec3(1.0, 0.96, 0.84), coreHot);
+          vec3 lanternCol = mix(glassAmb, lampInner * (0.72 + 0.38 * nightGlow), ovalGlow);
+          lhCol = mix(lhCol, lanternCol, lanternRoom * nightGlow * 0.94);
+        }
+        // Minuscule warm cottage window pinpoint at dusk/night
+        if (cottage > 0.3 && nightGlow > 0.05) {
+          float wx = abs(cx - 0.0005), wy = abs(h - (lhBase + 0.0040));
+          float cWin = smoothstep(0.0012, 0.0004, wx) * smoothstep(0.0014, 0.0005, wy);
+          lhCol += vec3(1.0, 0.78, 0.42) * cWin * nightGlow * 0.85;
+        }
+        outCol = mix(outCol, lhCol, fullMask * (1.0 - 0.20 * uFog));
+        outA = max(outA, fullMask * (1.0 - 0.20 * uFog));
+      }
+    }
+
+    // Physically Smooth, Slow Dual-Beam Rotating Fresnel Lighthouse Optic (~14s per full revolution!)
+    // Zero snapping/flipping: side beams fade smoothly to 0 as lens turns toward/away from viewer,
+    // while the central lantern gives a soft, meditative warm flare when sweeping past camera.
+    if (nightGlow > 0.05) {
+      vec2 lamp = vec2(lhX, lhLampY);
+      vec2 dL = vec2((sx - lamp.x) * (uRes.x / max(uRes.y, 1.0)), h - lamp.y);
+      float distL = length(dL);
+
+      float phase = uTime * 0.45; // peaceful ~14s full rotation
+      float sideAmt = pow(abs(sin(phase)), 1.65);     // 0 when facing viewer, smoothly peaks to 1 when sideways!
+      float faceFlare = pow(max(0.0, cos(phase)), 7.0) + pow(max(0.0, -cos(phase)), 7.0) * 0.45; // gentle warm pulse facing camera
+
+      // Delicate, well-proportioned lantern core (no oversized blinding yellow blob!)
+      float coreAmp = 0.38 + 0.72 * faceFlare;
+      float lampCore = exp(-distL * (isRefl ? 140.0 : 320.0)) * coreAmp
+                     + exp(-distL * 78.0) * (0.10 + 0.18 * faceFlare);
+
+      // Opposing twin Fresnel volumetric light cones (smoothly breathe in & out with sideAmt!)
+      float cone = 0.0;
+      if (!isRefl && sideAmt > 0.005) {
+        float ax = abs(dL.x);
+        // Gentle opposing tilt as the optics rotate
+        float slope = 0.035 * sign(dL.x) * sin(phase);
+        float beamY = abs(dL.y - ax * (0.025 + slope));
+        // Narrow crisp origin at lantern glass, gradually widening into soft misty cone
+        float coneW = 0.0024 + ax * 0.105;
+        float lenFade = exp(-ax * (4.6 - 1.4 * uFog)) * smoothstep(0.0015, 0.010, ax);
+        float atmVis = 0.24 + 0.20 * uFog + 0.16 * uNightAmt;
+        cone = exp(-pow(beamY / coneW, 2.0)) * lenFade * sideAmt * atmVis;
+      }
+
+      vec3 beamCol = mix(vec3(1.0, 0.85, 0.56), vec3(1.0, 0.94, 0.78), 0.35 * faceFlare) * (lampCore + cone) * nightGlow * (isRefl ? 0.72 : 1.0);
+      float glowA = clamp((lampCore + cone) * nightGlow, 0.0, 1.0);
+      if (glowA > 0.002) {
+        outCol = outCol * outA + beamCol;
+        outA = clamp(outA + glowA * (1.0 - outA), 0.0, 1.0);
+      }
+    }
+    return vec4(outCol, outA);
+  }
+
+  /* ---- 方案 B: 远岸城市天际线 + 跨海大桥 ---- */
+  if (uScene == 2) {
+    float clusterL = exp(-pow((sx - 0.31) / 0.14, 2.0));
+    float clusterR = exp(-pow((sx - 0.72) / 0.13, 2.0));
+    float env = clamp(clusterL + clusterR * 0.85, 0.0, 1.0);
+
+    float colA = floor(sx * 165.0);
+    float hA = (0.005 + pow(hash11(colA * 19.3 + 2.7), 1.8) * 0.052) * env;
+    float spireX = 0.328;
+    float spireH = (abs(sx - spireX) < 0.0032 ? 0.072 : 0.0) + (abs(sx - spireX) < 0.0010 ? 0.020 : 0.0);
+    float colB = floor(sx * 240.0 + 0.35);
+    float hB = (0.004 + pow(hash11(colB * 31.1 + 9.4), 1.5) * 0.030) * clamp(env * 1.25 + 0.12, 0.0, 1.0);
+
+    float bridgeA = 0.0;
+    if (sx > 0.445 && sx < 0.595) {
+      float deck = smoothstep(0.0018, 0.0006, abs(h - 0.0085));
+      float p1 = smoothstep(0.0019, 0.0008, abs(sx - 0.485)) * step(h, 0.028);
+      float p2 = smoothstep(0.0019, 0.0008, abs(sx - 0.555)) * step(h, 0.028);
+      float cableY = 0.0;
+      if (sx >= 0.485 && sx <= 0.555) {
+        float uB = (sx - 0.520) / 0.035; cableY = 0.0105 + 0.0170 * (uB * uB);
+      } else if (sx < 0.485) {
+        float uL = clamp((sx - 0.445) / 0.040, 0.0, 1.0); cableY = 0.0085 + 0.0190 * (uL * uL);
+      } else {
+        float uR = clamp((0.595 - sx) / 0.040, 0.0, 1.0); cableY = 0.0085 + 0.0190 * (uR * uR);
+      }
+      bridgeA = max(max(deck, smoothstep(0.0014, 0.0004, abs(h - cableY))), max(p1, p2));
+    }
+
+    float seawall = 0.0042 * smoothstep(0.05, 0.16, sx) * smoothstep(0.95, 0.84, sx);
+    float bldgH = max(max(max(hA, hB), spireH), seawall);
+    float bA = smoothstep(bldgH + edgeSoft, bldgH - edgeSoft * 0.6, h);
+    float mask = max(bA, isRefl ? bridgeA * 0.5 : bridgeA);
+
+    vec3 outCol = vec3(0.0);
+    float outA = 0.0;
+    if (mask > 0.01) {
+      vec3 baseCol = mix(vec3(0.022, 0.026, 0.044), mix(uPalH, vec3(0.30, 0.35, 0.44), 0.5), uDayAmt);
+      baseCol = mix(baseCol, fogCol, 0.38 + 0.45 * uFog);
+      if (!isRefl) baseCol += sCol * smoothstep(bldgH - 0.004, bldgH, h) * rimAmt * sunProx * 0.25;
+      if (nightGlow > 0.04 && bA > 0.3 && h > 0.0025 && h < bldgH - 0.002) {
+        vec2 wg = vec2(sx * 480.0, h * 360.0), wc = floor(wg), wf = fract(wg);
+        float wh = hash11(wc.x * 17.3 + wc.y * 91.7);
+        float litW = step(0.66, wh) * step(0.22, wf.x) * step(wf.x, 0.78) * step(0.28, wf.y) * step(wf.y, 0.74);
+        vec3 wt = wh > 0.90 ? vec3(0.70, 0.88, 1.0) : (wh > 0.78 ? vec3(1.0, 0.92, 0.72) : vec3(1.0, 0.74, 0.38));
+        baseCol += wt * litW * nightGlow * (isRefl ? 0.90 : 0.85);
+      }
+      if (nightGlow > 0.04 && h < 0.0045 && env > 0.15) {
+        float pDot = step(0.55, hash11(floor(sx * 320.0) * 23.1)) * exp(-pow((h - 0.002) / 0.0018, 2.0));
+        baseCol += vec3(1.0, 0.78, 0.44) * pDot * nightGlow * 0.72;
+      }
+      if (nightGlow > 0.04 && bridgeA > 0.3 && abs(h - 0.009) < 0.002) {
+        baseCol += vec3(1.0, 0.82, 0.48) * step(0.5, fract(sx * 220.0)) * nightGlow * 0.65;
+      }
+      outCol = baseCol; outA = mask * (1.0 - 0.35 * uFog);
+    }
+    if (nightGlow > 0.05) {
+      float blink = 0.25 + 0.75 * pow(0.5 + 0.5 * sin(uTime * 2.4), 3.0);
+      vec2 dB = vec2((sx - spireX) * (uRes.x / max(uRes.y, 1.0)), h - 0.092);
+      float bGlow = exp(-length(dB) * 260.0) * blink * nightGlow;
+      if (bGlow > 0.005) { outCol = outCol * outA + vec3(1.0, 0.22, 0.18) * bGlow * 1.4; outA = clamp(outA + bGlow, 0.0, 1.0); }
+    }
+    return vec4(outCol, outA);
+  }
+
+  /* ---- 方案 C: 极简孤岛礁石 + 海岸孤松 ---- */
+  if (uScene == 3) {
+    float ix = 0.692, uI = (sx - ix) / 0.056;
+    float asym = uI < 0.0 ? pow(max(0.0, 1.0 - (-uI) * 1.25), 0.72) : pow(max(0.0, 1.0 - uI * 0.95), 1.35);
+    float rockH = asym * 0.027 * (0.55 + 0.85 * fbm1(sx * 46.0 + 3.7) + 0.25 * vnoise1(sx * 115.0 + 1.2));
+    float uS = (sx - 0.614) / 0.018;
+    float subH = max(0.0, 1.0 - uS * uS) * (0.010 + 0.012 * fbm1(sx * 72.0 + 8.3));
+    float islH = max(rockH, subH);
+
+    float treeA = 0.0;
+    float tx = sx - 0.686, ty = h - 0.028;
+    if (abs(tx) < 0.044 && ty >= -0.004 && ty < 0.050) {
+      float trunkC = -0.0055 * smoothstep(0.0, 0.032, ty) + 0.0015 * sin(ty * 110.0);
+      float trunk = smoothstep(0.0015, 0.0005, abs(tx - trunkC)) * step(-0.004, ty) * step(ty, 0.029);
+      float fN = (fbm1(sx * 190.0 + h * 140.0) - 0.5) * 0.42;
+      float c1 = smoothstep(1.02, 0.68, length(vec2((tx + 0.011)/0.022, (ty - 0.032)/0.0068)) + fN);
+      float c2 = smoothstep(1.02, 0.68, length(vec2((tx - 0.008)/0.016, (ty - 0.024)/0.0056)) + fN);
+      float c3 = smoothstep(1.02, 0.68, length(vec2((tx + 0.001)/0.013, (ty - 0.039)/0.0052)) + fN);
+      treeA = max(trunk, max(c1, max(c2, c3)));
+    }
+
+    float rockA = smoothstep(islH + edgeSoft, islH - edgeSoft * 0.6, h) * step(0.0005, islH);
+    float mask = max(rockA, treeA);
+    vec3 outCol = vec3(0.0); float outA = 0.0;
+    if (mask > 0.01) {
+      vec3 baseCol = mix(vec3(0.015, 0.020, 0.034), mix(uPalZ * 0.45, vec3(0.12, 0.16, 0.22), 0.5), uDayAmt);
+      baseCol = mix(baseCol, fogCol, 0.20 + 0.45 * uFog);
+      if (!isRefl) baseCol += sCol * (smoothstep(islH - 0.004, islH + 0.001, h) * rockA + treeA * 0.45) * rimAmt * (0.28 + 0.55 * sunProx);
+      outCol = baseCol; outA = mask * (1.0 - 0.20 * uFog);
+    }
+    if (nightGlow > 0.05) {
+      vec2 lamp = vec2(0.666, 0.010);
+      vec2 dL = vec2((sx - lamp.x) * (uRes.x / max(uRes.y, 1.0)), h - lamp.y);
+      float fl = 0.88 + 0.12 * sin(uTime * 3.1 + sin(uTime * 7.3));
+      float glow = (exp(-length(dL) * 240.0) * 1.15 + exp(-length(dL) * 65.0) * 0.22) * fl * nightGlow;
+      if (glow > 0.004) { outCol = outCol * outA + vec3(1.0, 0.76, 0.40) * glow; outA = clamp(outA + glow, 0.0, 1.0); }
+    }
+    return vec4(outCol, outA);
+  }
+  return vec4(0.0);
+}
+`;
+
+/* ---- Pass 1: Sky + Milky Way + Sun + 3D Moon | Velvety Organic Fresnel Ocean ---- */
+const PASS1_FS = COMMON_GLSL + `
+float hash3(vec3 p) {
+  p = fract(p * 0.3183099 + 0.1); p *= 17.0;
+  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+float noise3(vec3 x) {
+  vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash3(i+vec3(0,0,0)), hash3(i+vec3(1,0,0)), f.x), mix(hash3(i+vec3(0,1,0)), hash3(i+vec3(1,1,0)), f.x), f.y),
+    mix(mix(hash3(i+vec3(0,0,1)), hash3(i+vec3(1,0,1)), f.x), mix(hash3(i+vec3(0,1,1)), hash3(i+vec3(1,1,1)), f.x), f.y),
+    f.z);
+}
+float fbm3(vec3 p) { float s = 0.0, a = 0.5; for (int i = 0; i < 4; i++) { s += a * noise3(p); p *= 2.07; a *= 0.5; } return s; }
+
+// Organic Ocean Swells + Counter-drifting Noise Wave Normal Map + Wind Foam Crests
+vec4 oceanSurface(vec2 wp, float dist) {
+  float chop = 0.62 + 0.98 * uWindN + 0.50 * uRain;
+  float atten = 1.0 / (1.0 + dist * 0.048);
+  float attenFine = 1.0 / (1.0 + dist * 0.17);
+  vec2 d = vec2(0.0);
+
+  // Broad directional swells
+  vec2 k1 = vec2(0.55, 1.15); d += k1 * cos(dot(wp, k1) + uTime * 1.08) * 0.025 * chop * atten;
+  vec2 k2 = vec2(-1.10, 1.65); d += k2 * cos(dot(wp, k2) - uTime * 1.40) * 0.019 * chop * atten;
+  vec2 k3 = vec2(2.15, 3.20); d += k3 * cos(dot(wp, k3) + uTime * 2.00) * 0.011 * chop * attenFine;
+
+  // Dual counter-drifting organic noise ripples (sampled from seamless GPU noise map)
+  vec2 wUv1 = wp * vec2(0.055, 0.115) + vec2(uTime * 0.017, uTime * 0.030);
+  vec2 wUv2 = wp * vec2(0.135, 0.270) + vec2(-uTime * 0.024, uTime * 0.045);
+  float eps = 0.008;
+  float h0 = texture2D(uTexCum, wUv1).g * 0.60 + texture2D(uTexCum, wUv2).g * 0.40;
+  float hx = texture2D(uTexCum, wUv1 + vec2(eps, 0.0)).g * 0.60 + texture2D(uTexCum, wUv2 + vec2(eps * 1.5, 0.0)).g * 0.40;
+  float hz = texture2D(uTexCum, wUv1 + vec2(0.0, eps)).g * 0.60 + texture2D(uTexCum, wUv2 + vec2(0.0, eps * 1.5)).g * 0.40;
+  vec2 texGrad = vec2(hx - h0, hz - h0) / eps;
+  d += texGrad * (0.044 * chop * attenFine);
+
+  float crest = smoothstep(0.68, 0.88, h0) * smoothstep(0.28, 0.85, uWindN + uRain * 0.5) * attenFine;
+  return vec4(normalize(vec3(-d.x, 1.0, -d.y)), crest);
+}
+
+void main() {
+  vec2 fragPx = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec3 rd = screenToRay(fragPx);
+
+  if (fragPx.y <= uHorizonY) {
+    /* ============ SKY HALF ============ */
+    vec3 col = evalSky(rd);
+
+    // Milky Way (fades in naturally as twilight deepens past -6.5 deg)
+    float mwNight = smoothstep(-6.5, -13.5, uSunAlt);
+    if (mwNight > 0.01 && rd.y > 0.01) {
+      float sinB = dot(rd, uGalPole);
+      float band = exp(-sinB * sinB * 24.0);
+      if (band > 0.01) {
+        vec3 galEast = normalize(cross(uGalPole, uGalCen));
+        float galLon = atan(dot(rd, galEast), dot(rd, uGalCen));
+        float coreBoost = 0.42 + 0.58 * exp(-galLon * galLon * 0.9);
+        vec2 mwUv = vec2(galLon * 0.32 + 0.5, sinB * 1.2 + 0.5);
+        float mwNoise = texture2D(uTexCum, mwUv).r;
+        float riftNoise = texture2D(uTexCum, mwUv * 2.1 + vec2(0.17, 0.43)).g;
+        float rift = 1.0 - 0.62 * exp(-sinB * sinB * 165.0) * smoothstep(0.32, 0.72, riftNoise);
+        float mwVis = mwNight * smoothstep(0.02, 0.16, rd.y) * (1.0 - 0.85 * uFog);
+        vec3 mwCol = mix(vec3(0.28, 0.34, 0.54), vec3(0.50, 0.54, 0.72), coreBoost);
+        col += mwCol * band * coreBoost * (0.45 + 0.75 * mwNoise) * rift * 0.24 * mwVis;
+      }
+    }
+
+    // Sun (screen-circular)
+    if (uSunAlt > -3.5 && uSunPx.x > -1e4) {
+      float ang = acos(clamp(dot(rd, uSunDir), -1.0, 1.0));
+      float sunPxR = uFocal * 0.0145, pxDist = length(fragPx - uSunPx);
+      vec3 sCol = sunColor();
+      float ext = clamp((uSunAlt + 1.0) / 10.0, 0.0, 1.0), vis = max(0.08, uSunVis);
+      float corona = exp(-ang * (14.0 + 10.0 * ext)) * (0.55 - 0.20 * ext) + exp(-ang * 4.5) * (0.22 - 0.08 * ext);
+      col += sCol * corona * vis * smoothstep(-3.0, 0.5, uSunAlt);
+      if (pxDist < sunPxR * 1.45) {
+        float u = pxDist / sunPxR, disc = smoothstep(1.06, 0.88, u), limb = sqrt(max(0.0, 1.0 - min(1.0, u * u)));
+        vec3 discCol = mix(sCol * vec3(1.0, 0.84, 0.68), vec3(1.0, 0.995, 0.97), pow(limb, 0.45));
+        col += discCol * disc * (1.25 + 0.55 * ext) * vis;
+      }
+    }
+
+    // 3D Physically Shaded Circular Moon + Subtle Additive Earthshine
+    if (uMoonAlt > -2.5 && uMoonPx.x > -1e4) {
+      float moonShow = clamp(uNightAmt * 1.25 + (1.0 - uDayAmt) * 0.55 + 0.18 * uMoonPhaseK, 0.0, 1.0);
+      float angM = acos(clamp(dot(rd, uMoonDir), -1.0, 1.0));
+      vec2 mDelta = vec2(fragPx.x - uMoonPx.x, uMoonPx.y - fragPx.y);
+      float mDist = length(mDelta);
+      if (uNightAmt > 0.04) {
+        float gs = clamp(uMoonAlt / 22.0, 0.0, 1.0) * uNightAmt * (0.25 + 0.75 * uMoonPhaseK) * (1.0 - 0.7 * uFog);
+        col += vec3(0.56, 0.68, 0.95) * (exp(-angM * 2.6) * 0.095 + exp(-angM * 11.0) * 0.085) * gs;
+      }
+      if (mDist < uMoonPxR * 9.0) {
+        float halo = exp(-max(0.0, mDist - uMoonPxR) / (uMoonPxR * (2.6 + 2.5 * uMoonPhaseK)));
+        col += vec3(0.75, 0.84, 1.0) * halo * (0.045 + 0.085 * uMoonPhaseK) * uNightAmt;
+      }
+      if (mDist < uMoonPxR * 1.08) {
+        vec2 mOff = mDelta / uMoonPxR; float r2 = dot(mOff, mOff);
+        if (r2 < 1.04) {
+          float edge = smoothstep(1.01, 0.93, sqrt(r2)), nz = sqrt(max(0.0, 1.0 - min(1.0, r2)));
+          vec3 mRight = normalize(cross(uCamU, uMoonDir)), mUp = normalize(cross(uMoonDir, mRight));
+          vec3 mNorm = normalize(mOff.x * mRight + mOff.y * mUp - nz * uMoonDir);
+          float maria = mix(0.74, 1.04, smoothstep(0.36, 0.66, fbm3(vec3(mOff * 2.2 + vec2(0.4, -0.2), nz * 2.2))));
+          float ndl = dot(mNorm, uSunDir);
+          float lit = smoothstep(-0.045, 0.11, ndl) * (0.76 + 0.24 * pow(max(0.0, ndl), 0.32));
+          vec3 moonTint = mix(vec3(0.98, 0.97, 0.93), vec3(1.0, 0.86, 0.68), smoothstep(18.0, 0.0, uMoonAlt) * 0.55);
+          float esCurve = uNightAmt * uNightAmt * smoothstep(0.52, 0.04, uMoonPhaseK) * smoothstep(0.0, 8.0, uMoonAlt);
+          vec3 earthshine = vec3(0.68, 0.76, 0.90) * (0.82 + 0.18 * maria) * (0.036 * esCurve) * (1.0 - lit);
+          col += (moonTint * maria * lit * (0.85 + 0.22 * uNightAmt) + earthshine) * edge * moonShow;
+        }
+      }
+    }
+
+    col = clamp(col * uBrightness + (ign(gl_FragCoord.xy) - 0.5) / 255.0, 0.0, 1.0);
+    gl_FragColor = vec4(col, 1.0);
+  } else {
+    /* ============ VELVETY ORGANIC FRESNEL OCEAN (Smooth Light/Dark Transitions!) ============ */
+    float dep = max(0.0018, -rd.y);
+    float dist = 1.0 / dep;
+    vec2 wp = rd.xz * dist;
+    vec4 surf = oceanSurface(wp, dist);
+    vec3 N = surf.xyz;            // full sharp normal for sparkling golden/silver glints
+    float crest = surf.w;
+
+    // Softened normal for broad sky/horizon reflection -> smooth, natural tonal transition with ZERO harsh patches!
+    vec3 Nsoft = normalize(mix(vec3(0.0, 1.0, 0.0), N, 0.58));
+    vec3 reflDir = reflect(rd, Nsoft);
+    reflDir.y = max(0.004, abs(reflDir.y));
+    reflDir = normalize(reflDir);
+
+    vec3 reflSky = evalSky(reflDir);
+    vec4 reflCloud = evalClouds(reflDir, 0.0);
+    vec3 reflCol = mix(reflSky, reflCloud.rgb, reflCloud.a * 0.84);
+
+    // Soft, gentle shoreline reflection of mountains/city/island (tight near coast, smoothly dissolved into open sea!)
+    float seaRelY = (fragPx.y - uHorizonY) / max(uRes.y, 1.0);
+    float reflSx = clamp(fragPx.x / max(uRes.x, 1.0) + N.x * 0.085, 0.0, 1.0);
+    float reflH  = max(0.0, seaRelY * 0.62 + abs(N.z) * 0.022);
+    vec4 sceneRefl = evalHorizonScene(reflSx, reflH, true);
+    // Gentle shoreline shadow that fades smoothly within top ~35% of the sea (never an abrupt dark wedge!)
+    float shoreFade = exp(-seaRelY * 19.0) * smoothstep(0.11, 0.0, seaRelY);
+    reflCol = mix(reflCol, mix(reflCol, sceneRefl.rgb, 0.55), sceneRefl.a * 0.52 * shoreFade);
+
+    // Glowing lights reflection (lighthouse lantern, coastal village, city windows) dances further down the ripples
+    float nightGlow = smoothstep(2.0, -5.0, uSunAlt);
+    if (nightGlow > 0.05 && uScene != 0) {
+      vec4 lightSamp = evalHorizonScene(reflSx, max(0.002, reflH * 0.42), true);
+      float lumS = max(0.0, dot(lightSamp.rgb, vec3(0.30, 0.50, 0.20)) - 0.16);
+      float waveSpark = 0.50 + 0.90 * pow(max(0.0, 1.0 - abs(N.z) * 4.5), 2.0);
+      reflCol += lightSamp.rgb * lumS * 1.40 * waveSpark * exp(-seaRelY * 8.5) * nightGlow;
+    }
+
+    reflCol *= mix(vec3(0.78, 0.82, 0.89), vec3(0.87, 0.90, 0.94), uDayAmt);
+
+    // Rich deep ocean water body color (harmonizes smoothly with sky ambient)
+    float heavyOv = smoothstep(0.55, 0.95, uCloud);
+    vec3 waterCol = mix(vec3(0.015, 0.021, 0.038), mix(uPalZ * 0.46, vec3(0.042, 0.050, 0.086), 0.52), smoothstep(-10.0, -1.0, uSunAlt));
+    waterCol = mix(waterCol, mix(vec3(0.045, 0.135, 0.220), vec3(0.088, 0.108, 0.132), heavyOv), smoothstep(0.0, 14.0, uSunAlt));
+
+    float cosV = clamp(dot(-rd, Nsoft), 0.0, 1.0);
+    float fresnel = 0.10 + 0.86 * pow(1.0 - cosV, 3.2);
+    vec3 col = mix(waterCol, reflCol, fresnel);
+
+    // Subtle organic wave-slope shading (smooth & balanced: no harsh dark/bright jumps!)
+    float waveRelief = clamp(dot(N, normalize(vec3(uSunDir.x, 0.42, uSunDir.z))), 0.0, 1.0);
+    col *= 0.89 + 0.20 * waveRelief;
+
+    // Delicate breezy whitecap foam highlights
+    vec3 foamCol = mix(vec3(0.20, 0.24, 0.34), vec3(0.88, 0.92, 0.96), smoothstep(-4.0, 10.0, uSunAlt));
+    col = mix(col, foamCol, crest * 0.24);
+
+    // Sun Specular "Shattered Gold" Glitter (uses full sharp wave normal N!)
+    if (uSunAlt > -2.5 && uSunVis > 0.02) {
+      vec3 sDir = normalize(vec3(uSunDir.x, max(0.025, uSunDir.y), uSunDir.z));
+      vec3 H = normalize(sDir - rd);
+      float ndh = max(0.0, dot(N, H));
+      float rough = mix(54.0, 24.0, uWindN);
+      float fogKill = pow(clamp(1.0 - uFog, 0.0, 1.0), 2.4);
+      float cloudKill = pow(clamp(1.0 - uCloud * 0.85, 0.0, 1.0), 1.3);
+      float sunFade = smoothstep(-2.0, 1.5, uSunAlt) * uSunVis * fogKill * cloudKill * (1.0 - 0.88 * uRain) * (1.0 - 0.88 * uSnow);
+      vec3 glintCol = mix(sunColor(), vec3(1.0, 0.98, 0.93), 0.20);
+      col += glintCol * (pow(ndh, rough * 0.28) * 0.38 + pow(ndh, rough * 2.2) * 1.48) * sunFade * (0.38 + 0.62 * pow(1.0 - cosV, 1.3));
+    }
+
+    // Moon Specular Silver-Blue Path
+    if (uMoonAlt > 0.0 && uNightAmt > 0.06 && uMoonPhaseK > 0.08) {
+      float mVis = (1.0 - 0.82 * uCloud) * (1.0 - 0.85 * uFog) * (1.0 - 0.85 * uRain) * (1.0 - 0.85 * uSnow);
+      if (mVis > 0.02) {
+        vec3 mDir = normalize(vec3(uMoonDir.x, max(0.02, uMoonDir.y), uMoonDir.z));
+        float ndhm = max(0.0, dot(N, normalize(mDir - rd)));
+        float mPow = smoothstep(0.0, 6.0, uMoonAlt) * uNightAmt * pow(uMoonPhaseK, 0.85) * mVis;
+        col += vec3(0.68, 0.78, 0.98) * (pow(ndhm, 32.0) * 0.24 + pow(ndhm, 210.0) * 1.05) * mPow * (0.35 + 0.65 * pow(1.0 - cosV, 1.4));
+      }
+    }
+
+    // Distant ship warm light reflection on sea (smoothly fades in, shrinks & dims as ship recedes!)
+    if (uShip.z > 0.005 && nightGlow > 0.05) {
+      float relBelow = seaRelY - uShip.y;
+      if (relBelow > -0.002) {
+        float sdx = abs(reflSx - uShip.x);
+        float wSpread = mix(300.0, 175.0, uShip.z); // narrower reflection as ship gets smaller/farther
+        float sRefl = exp(-sdx * wSpread) * exp(-max(0.0, relBelow) * mix(28.0, 15.0, uShip.z))
+                    * smoothstep(-0.002, 0.003, relBelow)
+                    * (0.55 + 0.45 * sin(uTime * 5.8 + seaRelY * 120.0));
+        col += vec3(1.0, 0.82, 0.45) * sRefl * 0.56 * uShip.z * nightGlow;
+      }
+    }
+
+    // Thunderstorm sea reflection
+    if (uThunderFlash > 0.01) {
+      col += vec3(0.32, 0.38, 0.52) * uThunderFlash * fresnel * 0.65;
+    }
+
+    // Low-lying coastal mist hugging the horizon (seamless atmospheric breath!)
+    vec3 fogCol = getFogColor();
+    float seaMist = clamp(exp(-dep * (24.0 - 16.0 * uFog)) * (0.36 + 0.64 * uFog), 0.0, 0.96);
+    col = mix(col, fogCol, seaMist);
+
+    col = clamp(col * uBrightness + (ign(gl_FragCoord.xy) - 0.5) / 255.0, 0.0, 1.0);
+    gl_FragColor = vec4(col, 1.0);
+  }
+}
+`;
+
+const STAR_VS = `
+attribute vec3 aEqu;
+attribute float aSize;
+attribute vec3 aCol;
+attribute float aPhase;
+uniform mat3  uEquToHoriz;
+uniform vec2  uRes;
+uniform float uHorizonY, uFocal, uOffY;
+uniform vec3  uCamF, uCamR, uCamU;
+uniform vec2  uMoonPx;
+uniform float uMoonPxR, uNightAmt, uTime, uDpr;
+varying vec3 vCol;
+varying float vAlpha;
+
+void main() {
+  vec3 d = normalize(uEquToHoriz * aEqu);
+  float z = dot(d, uCamF);
+  if (d.y < 0.012 || z <= 0.08) {
+    gl_Position = vec4(2.0, 2.0, 0.0, 1.0); gl_PointSize = 0.0; vAlpha = 0.0; vCol = vec3(0.0); return;
+  }
+  float sx = (dot(d, uCamR) / z) * uFocal + uRes.x * 0.5;
+  float sy = -(dot(d, uCamU) / z) * uFocal + uOffY;
+  if (sy > uHorizonY - 2.0 || (uMoonPx.x > -1e4 && length(vec2(sx, sy) - uMoonPx) < uMoonPxR * 1.05)) {
+    gl_Position = vec4(2.0, 2.0, 0.0, 1.0); gl_PointSize = 0.0; vAlpha = 0.0; vCol = vec3(0.0); return;
+  }
+  vec2 ndc = vec2((sx / uRes.x) * 2.0 - 1.0, 1.0 - (sy / uRes.y) * 2.0);
+  gl_Position = vec4(ndc, 0.0, 1.0);
+  gl_PointSize = clamp(aSize * uDpr, 1.75, 15.0);
+  float ext = smoothstep(0.012, 0.22, d.y);
+  float scintAmp = (aSize > 3.0 ? 0.14 : 0.04) * (1.0 + 0.9 * (1.0 - ext));
+  float twinkle = 1.0 - scintAmp + scintAmp * sin(uTime * (1.6 + fract(aPhase) * 2.2) + aPhase * 7.0);
+  vCol = aCol;
+  vAlpha = uNightAmt * ext * twinkle;
+}
+`;
+
+const STAR_FS = `
+precision highp float;
+varying vec3 vCol;
+varying float vAlpha;
+void main() {
+  if (vAlpha <= 0.005) discard;
+  vec2 p = gl_PointCoord * 2.0 - 1.0;
+  float r2 = dot(p, p);
+  if (r2 > 1.0) discard;
+  gl_FragColor = vec4(vCol, (exp(-r2 * 4.2) + exp(-r2 * 1.6) * 0.34) * vAlpha);
+}
+`;
+
+/* ---- Pass 3: Clouds + Horizon Scene + Low Coastal Mist + Night-Aware Fog + Vignette ---- */
+const PASS3_FS = COMMON_GLSL + `
+void main() {
+  vec2 fragPx = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec3 rd = screenToRay(fragPx);
+  vec3 outRGB = vec3(0.0);
+  float outA = 0.0;
+
+  if (fragPx.y <= uHorizonY) {
+    // 1. Clouds
+    vec4 cl = evalClouds(rd, 1.0);
+    outRGB = cl.rgb; outA = cl.a;
+
+    // 2. Overcast veil
+    if (uCloud > 0.55) {
+      float heavy = clamp((uCloud - 0.55) / 0.45, 0.0, 1.0);
+      float veilA = pow(heavy, 1.7) * (0.14 * uDayAmt + 0.10 * (1.0 - uDayAmt));
+      vec3 veilCol = mix(vec3(0.035, 0.045, 0.075), vec3(0.54, 0.58, 0.65), uDayAmt);
+      float nA = veilA + outA * (1.0 - veilA);
+      outRGB = (veilCol * veilA + outRGB * outA * (1.0 - veilA)) / max(nA, 1e-4);
+      outA = nA;
+    }
+
+    // 3. Horizon atmospheric haze (behind foreground silhouette)
+    float hBand = smoothstep(uHorizonY - uRes.y * 0.16, uHorizonY, fragPx.y);
+    float hazeA = hBand * hBand * (0.24 + 0.12 * uCloud) * (0.35 + 0.65 * uDayAmt);
+    vec3 hazeCol = mix(uPalS, getFogColor(), 0.45 + 0.4 * uCloud);
+    float nA2 = hazeA + outA * (1.0 - hazeA);
+    outRGB = (hazeCol * hazeA + outRGB * outA * (1.0 - hazeA)) / max(nA2, 1e-4);
+    outA = nA2;
+
+    // 4. Horizon Scene Silhouette (A: Bay+Lighthouse / B: City / C: Island)
+    float sx = fragPx.x / max(uRes.x, 1.0);
+    float h = (uHorizonY - fragPx.y) / max(uRes.y, 1.0);
+    vec4 sc = evalHorizonScene(sx, h, false);
+    if (sc.a > 0.002) {
+      float nAS = sc.a + outA * (1.0 - sc.a);
+      outRGB = (sc.rgb * sc.a + outRGB * outA * (1.0 - sc.a)) / max(nAS, 1e-4);
+      outA = nAS;
+    }
+
+    // 5. Soft low coastal mist hugging shoreline & mountain bases
+    float baseMist = exp(-h * 56.0) * (0.18 + 0.26 * uFog) * (0.45 + 0.55 * uDayAmt);
+    vec3 mistC = mix(getFogColor(), uPalS, 0.25);
+    float nAM = baseMist + outA * (1.0 - baseMist);
+    outRGB = (mistC * baseMist + outRGB * outA * (1.0 - baseMist)) / max(nAM, 1e-4);
+    outA = nAM;
+  }
+
+  // Night-aware full-sky fog
+  if (uFog > 0.02) {
+    vec3 fogCol = getFogColor();
+    float hProx = 1.0 - clamp(abs(fragPx.y - uHorizonY) / (uRes.y * 0.58), 0.0, 1.0);
+    float fogA = clamp(uFog * (0.24 + 0.58 * pow(hProx, 1.35)), 0.0, 0.90);
+    if (fragPx.y > uHorizonY) fogA *= 0.45;
+    float nAF = fogA + outA * (1.0 - fogA);
+    outRGB = (fogCol * fogA + outRGB * outA * (1.0 - fogA)) / max(nAF, 1e-4);
+    outA = nAF;
+  }
+
+  if (uThunderFlash > 0.01) {
+    float flashA = uThunderFlash * 0.16;
+    float nAT = flashA + outA * (1.0 - flashA);
+    outRGB = (vec3(0.82, 0.88, 1.0) * flashA + outRGB * outA * (1.0 - flashA)) / max(nAT, 1e-4);
+    outA = nAT;
+  }
+
+  vec2 uv = fragPx / uRes;
+  float vDist = length((uv - vec2(0.5, 0.46)) * vec2(1.0, uRes.y / max(uRes.x, 1.0) * 1.45));
+  float vig = smoothstep(0.38, 0.94, vDist) * uVignette;
+  outRGB *= uBrightness;
+  if (vig > 0.002) {
+    float nAV = vig + outA * (1.0 - vig);
+    outRGB = (outRGB * outA * (1.0 - vig)) / max(nAV, 1e-4);
+    outA = nAV;
+  }
+  outRGB = clamp(outRGB + (ign(gl_FragCoord.xy) - 0.5) / 255.0, 0.0, 1.0);
+  gl_FragColor = vec4(outRGB, outA);
+}
+`;
+
+let progBake, progPass1, progStar, progPass3;
+let quadBuf, starBuf, starCount = 0;
+let texCum, texCir;
+let uniforms1 = {}, uniforms3 = {}, uniformsStar = {};
+
+function initWebGL() {
+  if (!gl) return false;
+  progBake  = linkProgram(QUAD_VS, BAKE_FS);
+  progPass1 = linkProgram(QUAD_VS, PASS1_FS);
+  progStar  = linkProgram(STAR_VS, STAR_FS);
+  progPass3 = linkProgram(QUAD_VS, PASS3_FS);
+
+  quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+
+  const sb = buildStarBufferData();
+  starCount = sb.count;
+  starBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, starBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, sb.data, gl.STATIC_DRAW);
+
+  texCum = bakeCloudTexture(2048, 1024, 0.0);
+  texCir = bakeCloudTexture(2048, 1024, 1.0);
+
+  const uNames = [
+    'uRes','uHorizonY','uFocal','uOffY','uCamF','uCamR','uCamU',
+    'uSunDir','uSunPx','uSunAlt','uSunVis','uMoonDir','uMoonPx','uMoonAlt','uMoonPhaseK','uMoonR','uMoonPxR',
+    'uGalPole','uGalCen','uPalZ','uPalH','uPalS',
+    'uDayAmt','uNightAmt','uSunUp','uCloud','uRain','uSnow','uFog',
+    'uThunderFlash','uThunderPos','uWindVec','uWindN','uTime',
+    'uBrightness','uVignette','uScene','uShip','uTexCum','uTexCir'
+  ];
+  for (const n of uNames) {
+    uniforms1[n] = gl.getUniformLocation(progPass1, n);
+    uniforms3[n] = gl.getUniformLocation(progPass3, n);
+  }
+  for (const n of ['uEquToHoriz','uRes','uHorizonY','uFocal','uOffY','uCamF','uCamR','uCamU','uMoonPx','uMoonPxR','uNightAmt','uTime','uDpr']) {
+    uniformsStar[n] = gl.getUniformLocation(progStar, n);
+  }
+  return true;
+}
+
+function bakeCloudTexture(tw, th, mode) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, tw, th, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.viewport(0, 0, tw, th);
+  gl.useProgram(progBake);
+  gl.uniform1f(gl.getUniformLocation(progBake, 'uMode'), mode);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  const loc = gl.getAttribLocation(progBake, 'aPos');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.deleteFramebuffer(fbo);
+  return tex;
+}
+
+function applyCommonUniforms(u, d) {
+  gl.uniform2f(u.uRes, d.glW, d.glH);
+  gl.uniform1f(u.uHorizonY, d.glHorizonY);
+  gl.uniform1f(u.uFocal, d.glFocal);
+  gl.uniform1f(u.uOffY, d.glOffY);
+  gl.uniform3fv(u.uCamF, camF); gl.uniform3fv(u.uCamR, camR); gl.uniform3fv(u.uCamU, camU);
+  gl.uniform3fv(u.uSunDir, d.sunDir); gl.uniform2f(u.uSunPx, d.sunPx[0], d.sunPx[1]);
+  gl.uniform1f(u.uSunAlt, d.sun.alt); gl.uniform1f(u.uSunVis, d.sunVis);
+  gl.uniform3fv(u.uMoonDir, d.moonDir); gl.uniform2f(u.uMoonPx, d.moonPx[0], d.moonPx[1]);
+  gl.uniform1f(u.uMoonAlt, d.moon.alt); gl.uniform1f(u.uMoonPhaseK, d.moonK);
+  gl.uniform1f(u.uMoonR, d.moonR); gl.uniform1f(u.uMoonPxR, d.moonPxR);
+  gl.uniform3fv(u.uGalPole, d.galPole); gl.uniform3fv(u.uGalCen, d.galCen);
+  gl.uniform3fv(u.uPalZ, d.pal.z); gl.uniform3fv(u.uPalH, d.pal.h); gl.uniform3fv(u.uPalS, d.pal.s);
+  gl.uniform1f(u.uDayAmt, d.dayAmt); gl.uniform1f(u.uNightAmt, d.nightAmt); gl.uniform1f(u.uSunUp, d.sunUp);
+  gl.uniform1f(u.uCloud, d.wx.cloud); gl.uniform1f(u.uRain, d.wx.rain); gl.uniform1f(u.uSnow, d.wx.snow); gl.uniform1f(u.uFog, d.wx.fog);
+  gl.uniform1f(u.uThunderFlash, d.thunderFlash); gl.uniform2f(u.uThunderPos, d.thunderPos[0], d.thunderPos[1]);
+  gl.uniform2f(u.uWindVec, d.windVec[0], d.windVec[1]); gl.uniform1f(u.uWindN, d.windN);
+  gl.uniform1f(u.uTime, d.tSec);
+  gl.uniform1f(u.uBrightness, STATE.brightness); gl.uniform1f(u.uVignette, STATE.vignette);
+  gl.uniform1i(u.uScene, SCENE_ID[STATE.scene] ?? 1);
+  gl.uniform3f(u.uShip, d.ship.x, d.ship.seaRelY, d.ship.vis);
+  gl.uniform1i(u.uTexCum, 0); gl.uniform1i(u.uTexCir, 1);
+}
+
+/* ==================== Overlay: Precipitation + Livelier Easter Eggs ==================== */
+function hashInt(a, b) {
+  let h = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+
+function makeSnowSprite(softness) {
+  const c = document.createElement('canvas'); c.width = c.height = 48;
+  const g = c.getContext('2d');
+  const rg = g.createRadialGradient(24, 24, 0, 24, 24, 24);
+  if (softness < 0.5) {
+    rg.addColorStop(0, 'rgba(255,255,255,0.95)'); rg.addColorStop(0.38, 'rgba(245,250,255,0.68)');
+    rg.addColorStop(0.75, 'rgba(235,244,255,0.16)'); rg.addColorStop(1, 'rgba(235,244,255,0)');
+  } else {
+    rg.addColorStop(0, 'rgba(255,255,255,0.52)'); rg.addColorStop(0.45, 'rgba(245,250,255,0.36)');
+    rg.addColorStop(0.78, 'rgba(235,244,255,0.14)'); rg.addColorStop(1, 'rgba(235,244,255,0)');
+  }
+  g.fillStyle = rg; g.fillRect(0, 0, 48, 48);
+  return c;
+}
+const snowCrisp = makeSnowSprite(0), snowBokeh = makeSnowSprite(1);
+
+const SNOW_FLAKES = (() => {
+  let s = 30391;
+  const r = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+  const arr = [];
+  for (let i = 0; i < 900; i++) {
+    const u = r(), layer = u < 0.55 ? 0 : (u < 0.90 ? 1 : 2);
+    arr.push({
+      layer, x: r(), p: r() * 6.28318,
+      speed: layer === 0 ? (0.38 + r() * 0.35) : (layer === 1 ? (0.72 + r() * 0.50) : (1.15 + r() * 0.65)),
+      size:  layer === 0 ? (2.0 + r() * 1.6)   : (layer === 1 ? (4.2 + r() * 2.8)   : (9.5 + r() * 7.5)),
+      alpha: layer === 0 ? (0.28 + r() * 0.32) : (layer === 1 ? (0.45 + r() * 0.35) : (0.24 + r() * 0.24)),
+      sway:  layer === 0 ? (8 + r() * 12)      : (layer === 1 ? (16 + r() * 22)     : (24 + r() * 28)),
+      vx: (r() - 0.5) * 1.4
+    });
+  }
+  return arr;
+})();
+
+let ovHasPixels = false;
+
+const STORM = { nextAt: 4.0, flashStart: -10, pos: [0.5, 0.35] };
+function evalThunderFlash(tSec, thunder) {
+  if (thunder <= 0.02) return 0;
+  if (tSec >= STORM.nextAt) {
+    STORM.flashStart = tSec;
+    const baseGap = lerp(15.0, 5.5, thunder);
+    STORM.nextAt = tSec + baseGap * (0.55 + hashInt(Math.floor(tSec * 10), 17) * 0.9);
+    STORM.pos = [0.18 + hashInt(Math.floor(tSec * 13), 41) * 0.64, 0.22 + hashInt(Math.floor(tSec * 19), 73) * 0.28];
+  }
+  const dt = tSec - STORM.flashStart;
+  if (dt < 0 || dt > 0.55) return 0;
+  const p1 = Math.exp(-dt * 18.0);
+  const p2 = dt > 0.14 ? Math.exp(-(dt - 0.14) * 14.0) * 0.78 : 0.0;
+  return clamp((p1 + p2) * (0.55 + 0.45 * thunder), 0, 1);
+}
+
+function getShipState(tSec, wx) {
+  if (!STATE.easterEggs || wx.fog > 0.72) {
+    return { active: false, x: -1, seaRelY: 0, scale: 0, alpha: 0, vis: 0 };
+  }
+  // 72s cycle: 59s graceful left-to-right receding voyage + 13s quiet empty bay before next ship slowly emerges
+  const cyc = 72.0;
+  const activeFrac = 0.82;
+  const u = ((tSec + 10.0) % cyc) / cyc;
+  if (u >= activeFrac) {
+    return { active: false, x: -1, seaRelY: 0, scale: 0, alpha: 0, vis: 0 };
+  }
+  const p = u / activeFrac; // 0.0 (emerging on left) -> 1.0 (vanishing into far right horizon)
+  // Perspective horizontal travel: slightly faster when closer on left, slower as it recedes
+  const x = lerp(0.375, 0.655, Math.pow(p, 0.88));
+  // Perspective depth: starts slightly below horizon (closer), gradually rises onto horizon line (farther)
+  const seaRelY = lerp(0.011, 0.001, Math.pow(p, 0.78));
+  // Gradually shrinks as it sails away (1.28x -> 0.36x)
+  const scale = lerp(1.28, 0.36, Math.pow(p, 0.85));
+  // Smooth gradual fade-in on the left (~9.5s), gradual atmospheric dimming with distance, smooth fade-out (~13s)
+  const fadeIn  = smoothstep(0.0, 0.16, p);
+  const fadeOut = smoothstep(1.0, 0.76, p);
+  const distDim = lerp(1.0, 0.32, smoothstep(0.12, 0.95, p));
+  const fogAtten = clamp(1.0 - wx.fog * 1.15, 0.12, 1.0);
+  const alpha = fadeIn * fadeOut * distDim * fogAtten;
+  // Light intensity dims slightly faster with distance and matches fade-in/out smoothly
+  const vis = fadeIn * fadeOut * lerp(1.0, 0.24, Math.pow(p, 1.15)) * fogAtten;
+  return { active: alpha > 0.004, x, seaRelY, scale, alpha, vis };
+}
+
+function paintOverlay(d) {
+  const { tSec, sun, wx, dayAmt, nightAmt, windRel, windN, ship } = d;
+  const hasPrecip = wx.rain > 0.02 || wx.snow > 0.02;
+  const hasEggs = STATE.easterEggs;
+
+  if (!hasPrecip && !hasEggs) {
+    if (ovHasPixels) { ovctx.clearRect(0, 0, W, H); ovHasPixels = false; }
+    return;
+  }
+  ovctx.globalCompositeOperation = 'source-over';
+  ovctx.clearRect(0, 0, W, H);
+  ovHasPixels = true;
+
+  const scaleRef = Math.min(W, H) / 1000;
+  const nightGlow = smoothstep(2.0, -5.0, sun.alt);
+
+  /* ---- Easter Eggs: Distant Ship, Sea Birds, Frequent Shooting Stars ---- */
+  if (hasEggs) {
+    // 1. Distant Receding Ship (gradually emerges on left, shrinks & dims sailing right, fades completely)
+    if (ship.active) {
+      const sx = ship.x * W;
+      const sy = horizonY + ship.seaRelY * H;
+      const s = Math.max(0.32, scaleRef * 1.02 * ship.scale);
+      ovctx.save();
+      ovctx.globalAlpha = clamp(ship.alpha * 0.92, 0, 0.92);
+      ovctx.fillStyle = dayAmt > 0.4 ? 'rgba(38,52,70,0.72)' : 'rgba(12,16,28,0.88)';
+      ovctx.beginPath();
+      ovctx.moveTo(sx - 13*s, sy); ovctx.lineTo(sx - 11*s, sy - 3.2*s);
+      ovctx.lineTo(sx + 10*s, sy - 3.2*s); ovctx.lineTo(sx + 14*s, sy - 4.2*s);
+      ovctx.lineTo(sx + 12*s, sy); ovctx.closePath(); ovctx.fill();
+      ovctx.fillRect(sx - 6*s, sy - 6.8*s, 7*s, 3.6*s);
+      ovctx.fillRect(sx - 3.5*s, sy - 8.8*s, 1.4*s, 2.2*s);
+
+      if (nightGlow > 0.08 && ship.vis > 0.01) {
+        ovctx.globalAlpha = 1.0;
+        ovctx.globalCompositeOperation = 'lighter';
+        const lv = nightGlow * ship.vis;
+        const dot = (x, y, r, col) => {
+          const g = ovctx.createRadialGradient(x, y, 0, x, y, r);
+          g.addColorStop(0, col); g.addColorStop(1, 'rgba(0,0,0,0)');
+          ovctx.fillStyle = g; ovctx.beginPath(); ovctx.arc(x, y, r, 0, Math.PI * 2); ovctx.fill();
+        };
+        dot(sx - 2.5*s, sy - 5.2*s, 4.2*s, `rgba(255,215,130,${(0.85 * lv).toFixed(3)})`);
+        dot(sx + 3.0*s, sy - 3.8*s, 3.5*s, `rgba(255,195,110,${(0.70 * lv).toFixed(3)})`);
+        dot(sx + 11.5*s, sy - 4.2*s, 3.2*s, `rgba(110,255,175,${(0.65 * lv).toFixed(3)})`);
+        dot(sx - 10.5*s, sy - 3.6*s, 3.0*s, `rgba(255,95,85,${(0.60 * lv).toFixed(3)})`);
+      }
+      ovctx.restore();
+    }
+
+    // 2. Gliding Sea Birds (daytime & sunset/twilight, every ~16s)
+    if (sun.alt > -6.5 && wx.rain < 0.25 && wx.snow < 0.25 && wx.fog < 0.65) {
+      const birdVis = smoothstep(-6.5, -1.5, sun.alt) * (1.0 - wx.fog * 1.2);
+      const cycDur = 16.0;
+      const cyc = Math.floor((tSec + 3.0) / cycDur);
+      const u = ((tSec + 3.0) % cycDur) / cycDur;
+      if (u < 0.72) {
+        const p = u / 0.72;
+        const startX = W * (0.28 + hashInt(cyc, 11) * 0.24);
+        const baseY  = horizonY - H * (0.14 + hashInt(cyc, 23) * 0.14);
+        const dir = (cyc % 2 === 0) ? 1 : -1;
+        const flockX = startX + dir * (p - 0.5) * W * 0.42;
+        const fade = smoothstep(0.0, 0.12, p) * smoothstep(1.0, 0.82, p) * birdVis;
+        ovctx.save();
+        ovctx.strokeStyle = dayAmt > 0.35 ? `rgba(32,42,58,${0.55 * fade})` : `rgba(18,16,28,${0.68 * fade})`;
+        ovctx.lineCap = 'round';
+        for (let b = 0; b < 5; b++) {
+          const bx = flockX + (b - 2) * 22 * dir * scaleRef + Math.sin(b * 2.1) * 9;
+          const by = baseY + Math.abs(b - 2) * 8 * scaleRef + Math.sin(tSec * 1.4 + b * 1.7) * 5;
+          const wing = Math.sin(tSec * (5.2 + b * 0.35) + b * 1.9);
+          const span = (5.5 + (b % 2) * 1.6) * Math.max(0.85, scaleRef);
+          ovctx.lineWidth = 1.25;
+          ovctx.beginPath();
+          ovctx.moveTo(bx - span, by - wing * 3.0);
+          ovctx.quadraticCurveTo(bx - span * 0.45, by - 2.2 - wing * 1.5, bx, by);
+          ovctx.quadraticCurveTo(bx + span * 0.45, by - 2.2 - wing * 1.5, bx + span, by - wing * 3.0);
+          ovctx.stroke();
+        }
+        ovctx.restore();
+      }
+    }
+
+    // 3. Occasional Delicate Shooting Stars (calm & natural: random ~25–75s intervals, avg ~45s)
+    if (nightAmt > 0.15 && wx.cloud < 0.75 && wx.fog < 0.65) {
+      const metDur = 28.0;
+      const cyc = Math.floor((tSec + 6.0) / metDur);
+      const hasMeteor = hashInt(cyc, 37) < 0.62;
+      const slotDelay = hashInt(cyc, 53) * 16.0;
+      const localT = (tSec + 6.0) - cyc * metDur - slotDelay;
+      const life = 0.85;
+      if (hasMeteor && localT >= 0 && localT < life) {
+        const p = localT / life;
+        const fade = smoothstep(0.0, 0.14, p) * smoothstep(1.0, 0.25, p) * clamp(nightAmt * 1.3, 0, 1) * (1.0 - wx.cloud * 0.85);
+        const sx0 = W * (0.20 + hashInt(cyc, 71) * 0.60);
+        const sy0 = H * (0.08 + hashInt(cyc, 83) * 0.24);
+        const dirSign = (cyc % 2 === 0 ? 1 : -1);
+        const ang = 0.42 + hashInt(cyc, 97) * 0.35;
+        const dist = W * 0.15;
+        const vx = Math.cos(ang) * dist * dirSign;
+        const vy = Math.abs(Math.sin(ang)) * dist * 0.78 + 30;
+        const hx = sx0 + vx * p, hy = sy0 + vy * p;
+        const tailLen = 0.28 * (1.0 - 0.35 * p);
+        const tx = sx0 + vx * Math.max(0, p - tailLen), ty = sy0 + vy * Math.max(0, p - tailLen);
+
+        ovctx.save();
+        ovctx.globalCompositeOperation = 'lighter';
+        const g = ovctx.createLinearGradient(tx, ty, hx, hy);
+        g.addColorStop(0, 'rgba(180,210,255,0)');
+        g.addColorStop(0.7, `rgba(215,232,255,${0.48 * fade})`);
+        g.addColorStop(1, `rgba(255,255,255,${0.95 * fade})`);
+        ovctx.strokeStyle = g;
+        ovctx.lineWidth = 1.8;
+        ovctx.lineCap = 'round';
+        ovctx.beginPath(); ovctx.moveTo(tx, ty); ovctx.lineTo(hx, hy); ovctx.stroke();
+        const hg = ovctx.createRadialGradient(hx, hy, 0, hx, hy, 5.5);
+        hg.addColorStop(0, `rgba(255,255,255,${0.95 * fade})`);
+        hg.addColorStop(1, 'rgba(180,215,255,0)');
+        ovctx.fillStyle = hg; ovctx.beginPath(); ovctx.arc(hx, hy, 5.5, 0, Math.PI * 2); ovctx.fill();
+        ovctx.restore();
+      }
+    }
+  }
+
+  /* ---- Precipitation: Rain Streaks + Sea Splashes ---- */
+  if (wx.rain > 0.02) {
+    ovctx.save();
+    ovctx.globalCompositeOperation = 'lighter';
+    const gust = Math.sin(tSec * 0.09) * 0.5 + Math.sin(tSec * 0.27 + 1.4) * 0.3;
+    const count = Math.round(45 + 780 * Math.pow(wx.rain, 1.15));
+    const fallSpan = H + 260;
+    const tintBri = 0.52 + 0.48 * dayAmt;
+    const cr = Math.round(186 * tintBri), cg = Math.round(204 * tintBri), cb = Math.round(230 * tintBri);
+
+    for (let i = 0; i < count; i++) {
+      const depth = ((i * 0.7548776662) % 1);
+      const speed = (0.72 + depth * 1.65 + wx.rain * 1.05) * 340 * scaleRef;
+      const travel = tSec * speed + i * 53.7;
+      const cyc = Math.floor(travel / fallSpan);
+      const y = (travel - cyc * fallSpan) - 130;
+      const rx = hashInt(i, cyc) * (W + 240) - 120;
+      const len = (12 + depth * 42) * (0.9 + wx.rain * 0.75) * scaleRef;
+      const rj = (hashInt(i, cyc + 991) - 0.5) * 2;
+      const windSlant = windRel * (0.03 + 0.36 * windN) * (0.75 + 0.5 * depth) * (0.9 + 0.1 * gust);
+      const slant = windSlant + rj * (0.02 + 0.045 * depth);
+      const al = (0.035 + 0.14 * wx.rain) * (0.40 + 0.72 * depth) * (0.65 + 0.35 * dayAmt);
+      ovctx.strokeStyle = `rgba(${cr},${cg},${cb},${al.toFixed(3)})`;
+      ovctx.lineWidth = (0.75 + depth * 0.85) * Math.max(0.8, scaleRef);
+      ovctx.beginPath(); ovctx.moveTo(rx, y); ovctx.lineTo(rx - len * slant, y + len); ovctx.stroke();
+    }
+
+    const seaH = H - horizonY;
+    const splashes = Math.round(10 + 55 * wx.rain);
+    for (let i = 0; i < splashes; i++) {
+      const life = 0.55 + (i % 7) * 0.08;
+      const u = (tSec + i * 0.37) / life;
+      const cyc = Math.floor(u), p = u - cyc;
+      const sx = hashInt(i + 5000, cyc) * W;
+      const v = Math.pow(hashInt(i + 8000, cyc), 0.75);
+      const sy = horizonY + 4 + v * (seaH - 8);
+      const rad = (2.5 + v * 11.0) * p * scaleRef;
+      const a = (1.0 - p) * (0.10 + 0.16 * wx.rain) * (0.45 + 0.55 * dayAmt);
+      ovctx.strokeStyle = `rgba(${cr},${cg},${cb},${a.toFixed(3)})`;
+      ovctx.lineWidth = 0.8;
+      ovctx.beginPath(); ovctx.ellipse(sx, sy, rad, rad * (0.20 + 0.14 * v), 0, 0, Math.PI * 2); ovctx.stroke();
+    }
+    ovctx.restore();
+  }
+
+  /* ---- Precipitation: 3-Layer Bokeh Snow ---- */
+  if (wx.snow > 0.02) {
+    ovctx.save();
+    const count = Math.round(140 + 740 * wx.snow);
+    const fallH = H + 110;
+    const windDrift = windRel * windN * 145;
+    const nightDim = 0.62 + 0.38 * dayAmt;
+    for (let i = 0; i < count; i++) {
+      const f = SNOW_FLAKES[i % SNOW_FLAKES.length];
+      const sp = f.speed * (58 + wx.snow * 88) * scaleRef;
+      const travelY = tSec * sp + f.p * 240;
+      const cyc = Math.floor(travelY / fallH);
+      const y = (travelY - cyc * fallH) - 55;
+      const baseX = (f.x + hashInt(i + 12000, cyc) * 0.15) * W;
+      const sway = Math.sin(tSec * (0.55 + 0.25 * f.layer) + f.p) * f.sway * (0.6 + 0.5 * wx.snow);
+      const x = ((baseX + sway + tSec * (f.vx * 18 - windDrift * (0.5 + 0.5 * f.layer))) % (W + 60) + (W + 60)) % (W + 60) - 30;
+      const sz = f.size * (0.85 + 0.45 * wx.snow) * Math.max(0.8, scaleRef);
+      ovctx.globalAlpha = clamp(f.alpha * (0.55 + 0.55 * wx.snow) * nightDim, 0, 0.92);
+      ovctx.drawImage(f.layer === 2 ? snowBokeh : snowCrisp, x - sz * 0.5, y - sz * 0.5, sz, sz);
+    }
+    ovctx.restore();
+  }
+}
+
+/* ==================== Live Clock & Main Render ==================== */
+function liveMs() {
+  const now = Date.now();
+  if (STATE.at === null || STATE.at === '' || STATE.at === undefined) return now;
+  const d = new Date(now + STATE.tz * 3600000);
+  let y = d.getUTCFullYear(), m = d.getUTCMonth(), day = d.getUTCDate();
+  if (STATE.dateStr && /^\d{4}-\d{2}-\d{2}$/.test(STATE.dateStr)) {
+    const parts = STATE.dateStr.split('-').map(Number);
+    y = parts[0]; m = parts[1] - 1; day = parts[2];
+  }
+  const hour = parseFloat(STATE.at);
+  return Date.UTC(y, m, day, 0, 0, 0) + (hour - STATE.tz) * 3600000;
+}
+
+let lastFrameMeta = null;
+function computeFrame(tSec) {
+  const ms = liveMs();
+  const sun = sunPos(ms), moon = moonPos(ms), wx = weatherNow();
+  updateCamera(sun);
+
+  const pal = getPalette(sun.alt);
+  const sunUp = clamp((sun.alt + 3) / 8, 0, 1);
+  const dayAmt = clamp((sun.alt + 6) / 12, 0, 1);
+  const nightAmt = clamp((-sun.alt - 3.5) / 10, 0, 1);
+
+  const sunDir = altAzToVec(refracted(sun.alt), sun.az);
+  const moonDir = altAzToVec(refracted(moon.alt), moon.az);
+  const cosE = clamp(dot3(altAzToVec(sun.alt, sun.az), altAzToVec(moon.alt, moon.az)), -1, 1);
+  const moonK = clamp((1 - cosE) * 0.5, 0.01, 1.0);
+
+  let sunVis = 1.0 - 0.58 * wx.cloud;
+  if (wx.cloud > 0.68) sunVis *= clamp(1.0 - (wx.cloud - 0.68) / 0.30, 0, 1);
+  sunVis = clamp(sunVis * (1.0 - 0.82 * wx.fog), 0, 1);
+
+  const equMat = equToHorizMatrix(ms);
+  const galPole = norm3(mulMat3Vec3(equMat, GAL_POLE_EQ));
+  const galCen  = norm3(mulMat3Vec3(equMat, GAL_CEN_EQ));
+
+  const windN = clamp((wx.windSpeed || 0) / 14, 0, 1);
+  const toAz = ((wx.windDir || 250) + 180) * D2R;
+  const windRel = Math.sin(camAzRad - toAz);
+  const windSpeedScale = 0.55 + 1.45 * windN;
+  const windVec = [Math.sin(toAz) * windSpeedScale, Math.cos(toAz) * windSpeedScale];
+  const thunderFlash = evalThunderFlash(tSec, wx.thunder);
+  const ship = getShipState(tSec, wx);
+
+  const glScale = GL_W / W, glFocal = focal * glScale, glOffY = offY * glScale;
+  const projGL = (dir) => {
+    const z = dot3(dir, camF);
+    if (z <= 0.08) return [-1e5, -1e5];
+    return [(dot3(dir, camR) / z) * glFocal + GL_W * 0.5, -(dot3(dir, camU) / z) * glFocal + glOffY];
+  };
+  const moonR = 0.0135;
+  return {
+    ms, tSec, sun, moon, wx, pal, sunUp, dayAmt, nightAmt,
+    sunDir, sunPx: projGL(sunDir), moonDir, moonPx: projGL(moonDir), moonK,
+    moonR, moonPxR: Math.max(6 * glScale, glFocal * moonR),
+    sunVis, equMat, galPole, galCen, windN, windRel, windVec,
+    thunderFlash, thunderPos: STORM.pos, ship,
+    glW: GL_W, glH: GL_H, glHorizonY: horizonY * glScale, glFocal, glOffY, glDpr: glScale
+  };
+}
+
+function renderFrame(tSec) {
+  const d = computeFrame(tSec);
+  lastFrameMeta = d;
+
+  if (gl) {
+    gl.viewport(0, 0, d.glW, d.glH);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texCum);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texCir);
+
+    gl.disable(gl.BLEND);
+    gl.useProgram(progPass1);
+    applyCommonUniforms(uniforms1, d);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+    const a1 = gl.getAttribLocation(progPass1, 'aPos');
+    gl.enableVertexAttribArray(a1); gl.vertexAttribPointer(a1, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    if (d.nightAmt > 0.015) {
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      gl.useProgram(progStar);
+      gl.uniformMatrix3fv(uniformsStar.uEquToHoriz, false, d.equMat);
+      gl.uniform2f(uniformsStar.uRes, d.glW, d.glH);
+      gl.uniform1f(uniformsStar.uHorizonY, d.glHorizonY);
+      gl.uniform1f(uniformsStar.uFocal, d.glFocal);
+      gl.uniform1f(uniformsStar.uOffY, d.glOffY);
+      gl.uniform3fv(uniformsStar.uCamF, camF); gl.uniform3fv(uniformsStar.uCamR, camR); gl.uniform3fv(uniformsStar.uCamU, camU);
+      gl.uniform2f(uniformsStar.uMoonPx, d.moonPx[0], d.moonPx[1]);
+      gl.uniform1f(uniformsStar.uMoonPxR, d.moonPxR);
+      gl.uniform1f(uniformsStar.uNightAmt, d.nightAmt);
+      gl.uniform1f(uniformsStar.uTime, d.tSec);
+      gl.uniform1f(uniformsStar.uDpr, d.glDpr);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, starBuf);
+      const lEqu = gl.getAttribLocation(progStar, 'aEqu');
+      const lSz  = gl.getAttribLocation(progStar, 'aSize');
+      const lCol = gl.getAttribLocation(progStar, 'aCol');
+      const lPh  = gl.getAttribLocation(progStar, 'aPhase');
+      gl.enableVertexAttribArray(lEqu); gl.vertexAttribPointer(lEqu, 3, gl.FLOAT, false, 32, 0);
+      gl.enableVertexAttribArray(lSz);  gl.vertexAttribPointer(lSz,  1, gl.FLOAT, false, 32, 12);
+      gl.enableVertexAttribArray(lCol); gl.vertexAttribPointer(lCol, 3, gl.FLOAT, false, 32, 16);
+      gl.enableVertexAttribArray(lPh);  gl.vertexAttribPointer(lPh,  1, gl.FLOAT, false, 32, 28);
+      gl.drawArrays(gl.POINTS, 0, starCount);
+      gl.disableVertexAttribArray(lSz); gl.disableVertexAttribArray(lCol); gl.disableVertexAttribArray(lPh);
+    }
+
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(progPass3);
+    applyCommonUniforms(uniforms3, d);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+    const a3 = gl.getAttribLocation(progPass3, 'aPos');
+    gl.enableVertexAttribArray(a3); gl.vertexAttribPointer(a3, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  paintOverlay(d);
+  window.__frames = (window.__frames || 0) + 1;
+}
+
+/* ==================== Adaptive Power-Saving Loop ==================== */
+let rafId = null;
+let lastDrawTs = 0;
+
+function targetFps() {
+  if (STATE.paused) return 0;
+  const wx = weatherNow();
+  const hasPrecip = wx.rain > 0.02 || wx.snow > 0.02 || wx.thunder > 0.02;
+  const hasDynamicScene = STATE.easterEggs || STATE.scene === 'bay' || STATE.scene === 'city';
+  const meta = lastFrameMeta;
+  const hasBrightGlitter = meta ? (
+    (meta.sunUp > 0.02 && meta.sunVis > 0.04) ||
+    (meta.moon.alt > 0 && meta.nightAmt > 0.06 && meta.moonK > 0.12 && wx.cloud < 0.75)
+  ) : true;
+
+  let fps;
+  if (STATE.wfps > 0) {
+    fps = STATE.wfps;
+    if (!hasPrecip && !hasBrightGlitter && !hasDynamicScene && meta && meta.dayAmt < 0.05) {
+      fps = Math.min(fps, 8);
+    }
+  } else if (STATE.wfps === 0) {
+    fps = (!hasPrecip && !hasBrightGlitter && !hasDynamicScene && meta && meta.dayAmt < 0.05) ? 10 : 0;
+  } else {
+    // Auto power-saving (-1, default)
+    if (hasPrecip) fps = 45;
+    else if (hasBrightGlitter || (meta && meta.dayAmt > 0.05)) fps = 24;
+    else if (hasDynamicScene) fps = 18; // silky lighthouse sweep, waves, & shooting stars at low CPU!
+    else fps = 6;
+  }
+
+  if (STATE.powerSave) {
+    fps = fps === 0 ? 20 : Math.min(fps, hasPrecip ? 24 : 15);
+  }
+  return fps;
+}
+
+function loop(ts) {
+  if (STATE.paused) { rafId = null; return; }
+  const fps = targetFps();
+  const minGap = fps > 0 ? (1000 / fps) : 0;
+  if (minGap === 0 || (ts - lastDrawTs) >= minGap - 0.8) {
+    lastDrawTs = ts;
+    try { renderFrame(ts / 1000); } catch (e) { console.error('render', e); }
+  }
+  rafId = requestAnimationFrame(loop);
+}
+
+function startLoop() {
+  if (!STATE.paused && rafId === null) {
+    lastDrawTs = 0;
+    rafId = requestAnimationFrame(loop);
+  }
+}
+
+/* ==================== Resize & External Bridge API ==================== */
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  W = Math.max(320, window.innerWidth);
+  H = Math.max(200, window.innerHeight);
+
+  const glScale = Math.min(DPR, 1.25);
+  GL_W = Math.round(W * glScale);
+  GL_H = Math.round(H * glScale);
+  glcv.width = GL_W;
+  glcv.height = GL_H;
+
+  const ovScale = Math.max(1, Math.round(DPR));
+  ovcv.width = Math.round(W * ovScale);
+  ovcv.height = Math.round(H * ovScale);
+  ovctx.setTransform(ovScale, 0, 0, ovScale, 0, 0);
+  ovHasPixels = true;
+}
+
+window.__setPaused = function(p) {
+  STATE.paused = !!p;
+  if (STATE.paused) {
+    if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
+  } else {
+    startLoop();
+  }
+};
+
+window.__setPowerSave = function(ps) {
+  STATE.powerSave = !!ps;
+};
+
+window.__setOptions = function(opts) {
+  if (!opts) return;
+  if (opts.lat !== undefined) STATE.lat = Number(opts.lat);
+  if (opts.lon !== undefined) STATE.lon = Number(opts.lon);
+  if (opts.tz !== undefined) STATE.tz = Number(opts.tz);
+  if (opts.wfps !== undefined) STATE.wfps = Number(opts.wfps);
+  if (opts.brightness !== undefined) STATE.brightness = clamp(Number(opts.brightness), 0.5, 1.5);
+  if (opts.vignette !== undefined) STATE.vignette = clamp(Number(opts.vignette), 0.0, 0.5);
+  if (opts.scene !== undefined) STATE.scene = String(opts.scene);
+  if (opts.easterEggs !== undefined) STATE.easterEggs = !!opts.easterEggs;
+  if (opts.at !== undefined) STATE.at = opts.at === null ? null : String(opts.at);
+  if (opts.dbg !== undefined) {
+    STATE.dbg = Object.assign({ cloud: null, rain: null, snow: null, fog: null, wind: null, winddir: null, thunder: null }, opts.dbg || {});
+  }
+  if (!STATE.paused) renderFrame(performance.now() / 1000);
+};
+
+window.__renderAt = function(tSec) { renderFrame(tSec); };
+
+window.snapshotJPEG = function(q) {
+  renderFrame(performance.now() / 1000);
+  const tmp = document.createElement('canvas');
+  tmp.width = GL_W; tmp.height = GL_H;
+  const c2 = tmp.getContext('2d');
+  c2.drawImage(glcv, 0, 0);
+  if (ovHasPixels) c2.drawImage(ovcv, 0, 0, GL_W, GL_H);
+  return tmp.toDataURL('image/jpeg', q || 0.9);
+};
+
+/* ==================== Boot ==================== */
+initWebGL();
+resize();
+window.addEventListener('resize', () => { resize(); renderFrame(performance.now() / 1000); });
+renderFrame(performance.now() / 1000);
+startLoop();
+window.__ready = true;
+</script>
+</body>
+</html>

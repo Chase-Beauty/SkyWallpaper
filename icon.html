@@ -1,0 +1,111 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;background:transparent}
+</style></head><body>
+<canvas id="c" width="1024" height="1024"></canvas>
+<script>
+const c=document.getElementById('c'), x=c.getContext('2d');
+const S=1024, R=228;   // macOS 圆角约 22.4%
+
+function roundRect(ctx,x0,y0,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x0+r,y0);
+  ctx.arcTo(x0+w,y0,x0+w,y0+h,r);
+  ctx.arcTo(x0+w,y0+h,x0,y0+h,r);
+  ctx.arcTo(x0,y0+h,x0,y0,r);
+  ctx.arcTo(x0,y0,x0+w,y0,r);
+  ctx.closePath();
+}
+
+// 背景（圆角矩形）
+x.save();
+roundRect(x,0,0,S,S,R); x.clip();
+
+// 天空渐变
+const sky=x.createLinearGradient(0,0,0,S*0.78);
+sky.addColorStop(0,'#0A1430');
+sky.addColorStop(0.34,'#2A2F62');
+sky.addColorStop(0.56,'#7B4A72');
+sky.addColorStop(0.72,'#D4734F');
+sky.addColorStop(0.86,'#F2A25C');
+sky.addColorStop(1,'#FFD79A');
+x.fillStyle=sky; x.fillRect(0,0,S,S*0.78);
+
+// 太阳光晕
+const sunY=S*0.655, sunR=S*0.040;
+const gl=x.createRadialGradient(S*0.5,sunY,0,S*0.5,sunY,S*0.46);
+gl.addColorStop(0,'rgba(255,225,175,0.55)');
+gl.addColorStop(0.35,'rgba(255,180,120,0.22)');
+gl.addColorStop(1,'rgba(255,160,110,0)');
+x.fillStyle=gl; x.fillRect(0,0,S,S*0.80);
+
+// 云
+function cloud(cx,cy,w,a){
+  const g=x.createRadialGradient(cx,cy,0,cx,cy,w);
+  g.addColorStop(0,'rgba(255,205,170,'+a+')');
+  g.addColorStop(0.55,'rgba(255,190,160,'+(a*0.45)+')');
+  g.addColorStop(1,'rgba(255,180,150,0)');
+  x.save(); x.translate(cx,cy); x.scale(1,0.34); x.fillStyle=g;
+  x.beginPath(); x.arc(0,0,w,0,7); x.fill(); x.restore();
+}
+cloud(S*0.30,S*0.44,S*0.26,0.30);
+cloud(S*0.72,S*0.36,S*0.20,0.22);
+cloud(S*0.55,S*0.52,S*0.30,0.16);
+
+// 海面
+const sea=x.createLinearGradient(0,S*0.78,0,S);
+sea.addColorStop(0,'#3A2E3E');
+sea.addColorStop(0.35,'#1B1626');
+sea.addColorStop(1,'#0A0812');
+x.fillStyle=sea; x.fillRect(0,S*0.78,S,S*0.22);
+
+// 太阳本体
+x.save();
+x.globalCompositeOperation='lighter';
+const core=x.createRadialGradient(S*0.5,sunY,0,S*0.5,sunY,sunR*1.9);
+core.addColorStop(0,'rgba(255,255,252,1)');
+core.addColorStop(0.34,'rgba(255,244,214,0.98)');
+core.addColorStop(0.62,'rgba(255,214,160,0.55)');
+core.addColorStop(1,'rgba(255,196,146,0)');
+x.fillStyle=core; x.beginPath(); x.arc(S*0.5,sunY,sunR*1.9,0,7); x.fill();
+x.restore();
+
+// 地平线暖光
+x.save(); x.globalCompositeOperation='lighter';
+x.translate(S*0.5,S*0.78); x.scale(1,0.055);
+const hz=x.createRadialGradient(0,0,0,0,0,S*0.42);
+hz.addColorStop(0,'rgba(255,214,168,0.80)');
+hz.addColorStop(0.45,'rgba(255,192,142,0.22)');
+hz.addColorStop(1,'rgba(255,180,130,0)');
+x.fillStyle=hz; x.beginPath(); x.arc(0,0,S*0.42,0,7); x.fill();
+x.restore();
+
+// 海面反光
+x.save(); x.globalCompositeOperation='lighter';
+for(let i=0;i<22;i++){
+  const v=i/22, yy=S*0.785+v*S*0.20;
+  const w=(S*0.038)*(0.5+v*2.2);
+  const a=(1-v)*(1-v)*0.38;
+  const g=x.createLinearGradient(S*0.5-w,yy,S*0.5+w,yy);
+  g.addColorStop(0,'rgba(255,190,130,0)');
+  g.addColorStop(0.5,'rgba(255,205,150,'+a+')');
+  g.addColorStop(1,'rgba(255,190,130,0)');
+  x.fillStyle=g; x.fillRect(S*0.5-w,yy,w*2,S*0.22/26*2.0);
+}
+x.restore();
+
+// 顶部高光 / 底部内阴影，增加体积
+const topGrad=x.createLinearGradient(0,0,0,S*0.5);
+topGrad.addColorStop(0,'rgba(255,255,255,0.10)');
+topGrad.addColorStop(1,'rgba(255,255,255,0)');
+x.fillStyle=topGrad; x.fillRect(0,0,S,S*0.5);
+
+x.restore();
+
+// 描边
+x.save();
+roundRect(x,1.5,1.5,S-3,S-3,R-1.5);
+x.strokeStyle='rgba(255,255,255,0.14)';
+x.lineWidth=3;
+x.stroke();
+x.restore();
+</script></body></html>
